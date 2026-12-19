@@ -1,0 +1,18 @@
+[Unit]
+Description=Private Harness API
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=%h/.local/share/harness-api/runtime/bin/harness-admin serve
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=75
+NoNewPrivileges=yes
+PrivateTmp=yes
+Delegate=cpu memory pids
+
+[Install]
+WantedBy=default.target

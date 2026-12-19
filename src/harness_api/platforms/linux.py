@@ -1,0 +1,148 @@
+"""Rootless command sandbox. The caller must also have delegated cgroup controls."""
+
+import asyncio
+import contextlib
+import os
+import signal
+import sys
+from pathlib import Path
+
+from ..common import Fault, require, uid
+from ..security import check_content
+
+
+def command(workspace, argv, readonly):
+    require(
+        sys.platform == "linux"
+        and isinstance(argv, list)
+        and 0 < len(argv) <= 128
+        and all(isinstance(a, str) and "\0" not in a for a in argv),
+        400,
+        "invalid_command",
+        "Invalid argument array.",
+    )
+    check_content(argv)
+    require(
+        workspace.is_dir()
+        and not workspace.is_symlink()
+        and not workspace.resolve().is_relative_to("/mnt"),
+        503,
+        "storage_unavailable",
+        "Use native storage.",
+    )
+    # An empty mount namespace. No /init, /run/WSL, interop variables, home, host
+    # configuration, service environment or provider login is inherited.
+    args = [
+        "/usr/bin/bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--disable-userns",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/home/worker",
+        "--setenv",
+        "HOME",
+        "/home/worker",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+    ]
+    for path in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share"):
+        if Path(path).exists():
+            args += ["--ro-bind", path, path]
+    for name in ("bin", "lib", "lib64"):
+        if Path("/usr", name).exists():
+            args += ["--symlink", "usr/" + name, "/" + name]
+    args += [
+        "--ro-bind" if readonly else "--bind",
+        str(workspace),
+        "/workspace",
+        "--chdir",
+        "/workspace",
+        "--",
+        *argv,
+    ]
+    return args
+
+
+class Group:
+    def __init__(self, cfg):
+        relative = Path("/proc/self/cgroup").read_text().strip().split("::")[-1].lstrip("/")
+        self.root = Path("/sys/fs/cgroup") / relative / uid("harness")
+        try:
+            self.root.mkdir()
+            for name, value in {
+                "memory.max": cfg.memory_mib * 1024**2,
+                "pids.max": cfg.processes,
+                "cpu.max": f"{cfg.cpu_cores * 100000} 100000",
+            }.items():
+                path = self.root / name
+                if not path.exists():
+                    raise OSError("missing controller")
+                path.write_text(str(value))
+        except OSError:
+            with contextlib.suppress(OSError):
+                self.root.rmdir()
+            raise Fault(
+                503, "cgroup_unavailable", "Delegate memory, CPU and PID controllers to the supervisor."
+            ) from None
+
+    def close(self):
+        (self.root / "cgroup.kill").write_text("1")
+        with contextlib.suppress(OSError):
+            self.root.rmdir()
+
+
+async def execute(cfg, workspace, argv, readonly):
+    args = command(workspace, argv, readonly)
+    group = Group(cfg.isolation)
+    proc = None
+    try:
+        # The helper joins the bounded group before exec. It never runs untrusted
+        # input outside bwrap, even if cgroup enrollment fails.
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys,os,pathlib; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); os.execv(sys.argv[2],sys.argv[2:])",
+            str(group.root / "cgroup.procs"),
+            *args,
+            env={"PATH": "/usr/bin:/bin"},
+            cwd="/",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+        async with asyncio.timeout(cfg.limits.tool):
+            chunks = bytearray()
+            while chunk := await proc.stdout.read(65536):
+                chunks.extend(chunk)
+                require(len(chunks) <= 1024**2, 413, "output_limit", "Tool output limit exceeded.")
+            status = await proc.wait()
+            text = chunks.decode(errors="replace")
+            if status and text.startswith("bwrap:"):
+                raise Fault(503, "sandbox_error", "Sandbox startup failed. Inspect platform qualification.")
+            check_content(text)
+            return {"exit_code": status, "output": text}
+    finally:
+        group.close()
+        if proc and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()

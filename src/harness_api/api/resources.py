@@ -1,0 +1,555 @@
+import asyncio
+import json
+import time
+
+from fastapi import APIRouter, Request, Response
+from fastapi.responses import StreamingResponse
+from starlette.datastructures import UploadFile
+
+from ..common import Fault, encode, fields, found, parse, require, uid
+from ..security import check_content
+from ..services.files import info, safe, unpack
+from ..services.runs import append, public_run
+from ..services.workspace import inspect_recovery
+from .inference import body, key, version
+
+router = APIRouter()
+
+
+def context(request, *scopes):
+    who = request.state.who
+    who.need(*scopes)
+    return request.app.state.runs, who
+
+
+def listing(items, request, field="id"):
+    n = request.query_params.get("limit", "20")
+    require(n.isdigit() and len(n) <= 3 and 1 <= int(n) <= 100, param="limit")
+    n = int(n)
+    after = request.query_params.get("after")
+    if after:
+        offset = next((idx for idx, x in enumerate(items) if x[field] == after), None)
+        require(offset is not None, 400, "unknown_cursor", "Refresh this listing.")
+        items = items[offset + 1 :]
+    page = items[:n]
+    return dict(
+        object="list",
+        data=page,
+        has_more=len(items) > n,
+        first_id=page[0][field] if page else None,
+        last_id=page[-1][field] if page else None,
+        next_cursor=page[-1][field] if len(items) > n else None,
+    )
+
+
+def conversation(c):
+    return dict(object="conversation", id=c["id"], metadata=c["metadata"], created_at=c["created_at"])
+
+
+def model(name):
+    return dict(object="model", id=name, owned_by="harness-api", created=0)
+
+
+@router.get("/models")
+async def models(request: Request):
+    svc, w = context(request, "models:read")
+    return dict(object="list", data=[model(k) for k in svc.router.routes(w)])
+
+
+@router.get("/models/{name:path}")
+async def retrieve(name: str, request: Request):
+    svc, w = context(request, "models:read")
+    name = svc.cfg.aliases.get(name, name)
+    require(name in svc.router.routes(w), 404, "model_not_found", "Model not found.")
+    return model(name)
+
+
+@router.get("/harness/capabilities")
+async def capabilities(request: Request):
+    svc, w = context(request, "models:read")
+    return svc.router.capabilities(w)
+
+
+@router.get("/harness/conversations")
+async def conversations(request: Request):
+    svc, w = context(request, "conversations:read")
+    items = []
+    for row in svc.db.sql(
+        "SELECT data FROM conversations WHERE owner=? ORDER BY modified DESC,id", w.owner
+    ):
+        c = json.loads(row[0])
+        items.append(dict(**conversation(c), revision=c["rev"], model=c["model"], plans=c["plans"]))
+    return listing(items, request)
+
+
+def add_items(c, items, limit=100):
+    require(isinstance(items, list) and len(items) <= limit)
+    for item in items:
+        require(isinstance(item, dict) and item.get("role") in ("user", "assistant", "system", "developer"))
+        content = item.get("content")
+        if isinstance(content, list):
+            require(all(isinstance(v, dict) and isinstance(v.get("text"), str) for v in content))
+            content = "\n".join(v["text"] for v in content)
+        require(isinstance(content, str))
+        append(c, item["role"], content)
+
+
+def item_view(m):
+    return dict(
+        type="message",
+        id=m["id"],
+        role=m["role"],
+        status="completed",
+        content=[
+            dict(type="output_text", text=m["content"], annotations=[])
+            if m["role"] == "assistant"
+            else dict(type="input_text", text=m["content"])
+        ],
+    )
+
+
+@router.post("/conversations")
+async def create(request: Request, response: Response):
+    svc, w = context(request, "conversations:write")
+    data = await body(request, True)
+    fields(data, {"metadata", "items"})
+    check_content(data)
+    require(isinstance(data.get("metadata", {}), dict))
+
+    def new():
+        c = svc.db.new(w.owner, metadata=data.get("metadata"))
+        add_items(c, data.get("items", []))
+        svc.db.save(c)
+        return c["id"]
+
+    with svc.db.tx():
+        cid, _ = svc.db.dedup(w.owner, key(request), ["create", data], new)
+    c = svc.db.conv(cid, w.owner)
+    response.headers["X-Harness-Conversation-Id"] = cid
+    response.headers["ETag"] = f'"{c["rev"]}"'
+    return conversation(c)
+
+
+@router.get("/conversations/{cid}")
+async def details(cid: str, request: Request, response: Response):
+    svc, w = context(request, "conversations:read")
+    c = svc.db.conv(cid, w.owner)
+    response.headers["ETag"] = f'"{c["rev"]}"'
+    return conversation(c)
+
+
+def mutable(svc, w, cid, request, match=False, file_version=False):
+    c = svc.db.conv(cid, w.owner)
+    require(
+        not svc.db.pending(cid) and cid not in svc.tasks and not svc.sessions.locks[cid].locked(),
+        409,
+        "workspace_busy",
+        "Finish current work first.",
+    )
+    require(
+        file_version or version(request, c["rev"] if not match else None) == c["rev"],
+        409,
+        "revision_conflict",
+        "Reload and set If-Match.",
+    )
+    return c
+
+
+@router.post("/conversations/{cid}")
+async def update(cid: str, request: Request):
+    svc, w = context(request, "conversations:write")
+    data = await body(request)
+    fields(data, {"metadata"})
+    require(isinstance(data.get("metadata"), dict))
+    check_content(data)
+    c = mutable(svc, w, cid, request)
+    c["metadata"] = data["metadata"]
+    svc.db.save(c)
+    return conversation(c)
+
+
+@router.delete("/conversations/{cid}")
+async def delete(cid: str, request: Request):
+    svc, w = context(request, "conversations:delete")
+    c = mutable(svc, w, cid, request, True)
+    async with svc.sessions.locks[cid]:
+        await svc.sessions.stop_locked(cid, "delete")
+        require(not svc.db.pending(cid), 409, "workspace_busy", "Finish current work first.")
+        svc.files.delete_conversation(c)
+        svc.db.audit(w.kid, "conversation.delete", cid)
+    return dict(id=cid, object="conversation.deleted", deleted=True)
+
+
+@router.get("/conversations/{cid}/items")
+async def items(cid: str, request: Request):
+    svc, w = context(request, "conversations:read")
+    rows = svc.db.conv(cid, w.owner)["history"]
+    if request.query_params.get("order", "desc") == "desc":
+        rows.reverse()
+    return listing([item_view(x) for x in rows], request)
+
+
+@router.get("/conversations/{cid}/items/{mid}")
+async def item(cid: str, mid: str, request: Request):
+    svc, w = context(request, "conversations:read")
+    rows = svc.db.conv(cid, w.owner)["history"]
+    return item_view(found(next((m for m in rows if m["id"] == mid), None)))
+
+
+@router.post("/conversations/{cid}/items")
+async def insert_items(cid: str, request: Request):
+    svc, w = context(request, "conversations:write")
+    data = await body(request)
+    check_content(data)
+    c = mutable(svc, w, cid, request)
+    before = len(c["history"])
+    add_items(c, data.get("items"))
+    invalidate(c, svc)
+    return listing([item_view(x) for x in c["history"][before:]], request)
+
+
+def invalidate(c, svc):
+    c.pop("native", None)
+    if session := svc.sessions.live.get(c["id"]):
+        session.driver.healthy = False
+    for p in c["plans"]:
+        p["approved"] = False
+    c["grants"] = []
+    c["workspace_version"] += 1
+    svc.db.save(c)
+
+
+@router.delete("/conversations/{cid}/items/{mid}")
+async def delete_item(cid: str, mid: str, request: Request):
+    svc, w = context(request, "conversations:delete")
+    c = mutable(svc, w, cid, request, True)
+    c["history"].remove(found(next((m for m in c["history"] if m["id"] == mid), None)))
+    invalidate(c, svc)
+    return conversation(c)
+
+
+@router.post("/harness/conversations/{cid}/migrate")
+async def migrate(cid: str, request: Request):
+    svc, w = context(request, "conversations:write", "runs:execute")
+    data = await body(request)
+    c = mutable(svc, w, cid, request, True)
+    require(
+        cid not in svc.sessions.live, 409, "session_active", "Stop the current session before migration."
+    )
+    c["model"] = svc.router.settings(w, data, "chat")["model"]
+    invalidate(c, svc)
+    svc.db.event(cid, None, "conversation.migrated", {"model": c["model"]})
+    return conversation(c)
+
+
+@router.get("/harness/sessions")
+async def sessions(request: Request):
+    svc, w = context(request, "conversations:read")
+    results = []
+    for cid in list(svc.sessions.live):
+        c = svc.db.conv(cid)
+        if c["owner"] != w.owner:
+            continue
+        item = svc.sessions.snapshot(c)
+        if all(request.query_params.get(f, item[f]) == item[f] for f in ("state", "model")):
+            results.append(item)
+    return listing(results, request, "conversation_id")
+
+
+@router.get("/harness/sessions/{cid}")
+async def session(cid: str, request: Request):
+    svc, w = context(request, "conversations:read")
+    return svc.sessions.snapshot(svc.db.conv(cid, w.owner))
+
+
+@router.post("/harness/sessions/{cid}/{action}")
+async def lifecycle(cid: str, action: str, request: Request):
+    svc, w = context(request, "sessions:control")
+    svc.db.conv(cid, w.owner)
+    return await svc.sessions.control(w, cid, action, key(request))
+
+
+@router.get("/harness/runs/{rid}")
+async def run(rid: str, request: Request):
+    svc, w = context(request, "conversations:read")
+    return public_run(svc.db.run(rid, w.owner))
+
+
+@router.get("/harness/runs/{rid}/recovery")
+async def recovery(rid: str, request: Request):
+    svc, w = context(request, "conversations:read", "files:read", "runs:control")
+    record = svc.db.run(rid, w.owner)
+    require(
+        not svc.sessions.locks[record["conversation_id"]].locked(),
+        409,
+        "session_busy",
+        "Wait for the session transition.",
+    )
+    return inspect_recovery(svc.db, record)
+
+
+@router.post("/harness/runs/{rid}/{action}")
+async def run_control(rid: str, action: str, request: Request):
+    svc, w = context(request, "runs:control")
+    data = await body(request, True)
+    fields(data, {"side_effects_reconciled", "workspace_digest"} if action == "resume" else set())
+    return await svc.control(
+        w, rid, action, data.get("side_effects_reconciled") is True, data.get("workspace_digest")
+    )
+
+
+@router.get("/harness/conversations/{cid}/interactions")
+async def pending(cid: str, request: Request):
+    svc, w = context(request, "conversations:read")
+    svc.db.conv(cid, w.owner)
+    status = request.query_params.get("status", "pending")
+    return listing(
+        [
+            json.loads(x[0])
+            for x in svc.db.sql(
+                "SELECT data FROM interactions WHERE cid=? AND status=? ORDER BY rowid", cid, status
+            )
+        ],
+        request,
+    )
+
+
+@router.post("/harness/interactions/{iid}/{action}")
+async def interact(iid: str, action: str, request: Request):
+    svc, w = context(request, "conversations:read")
+    data = await body(request, True)
+    item = svc.db.interaction(iid, w.owner)
+    if action == "ack":
+        w.need("conversations:write")
+        require(item["status"] == "pending", 409, "stale_interaction", "Interaction already settled.")
+        item["acknowledged"] = True
+        svc.db.put_interaction(item)
+        return item
+    require((action, item["kind"]) in (("answer", "question"), ("decision", "permission")), param="action")
+    result = svc.reply(w, iid, data, version(request), key(request))
+    return dict(
+        interaction_id=iid,
+        status="resolved",
+        run_id=result["rid"],
+        continuation="cancelled" if result.get("cancelled") else "queued",
+    )
+
+
+@router.post("/harness/plans/{pid}/approve")
+async def approve(pid: str, request: Request):
+    svc, w = context(request, "plans:approve")
+    data = await body(request)
+    require(isinstance(data.get("conversation_id"), str) and type(data.get("revision")) is int)
+    c = mutable(svc, w, data.get("conversation_id"), request)
+    require(c["plans"] and c["plans"][-1]["id"] == pid, 404, "not_found", "Plan not found.")
+    plan = c["plans"][-1]
+    require(
+        plan["revision"] == data.get("revision") and plan["workspace_version"] == c["workspace_version"],
+        409,
+        "stale_plan",
+        "Revalidate this plan.",
+    )
+    plan.update(approved=True, approved_by=w.kid)
+    svc.db.save(c)
+    svc.db.event(c["id"], None, "plan.approved", {"id": pid, "revision": plan["revision"]})
+    return plan
+
+
+@router.get("/harness/conversations/{cid}/events")
+async def events(cid: str, request: Request):
+    svc, w = context(request, "conversations:read")
+    db = svc.db
+    db.conv(cid, w.owner)
+    cursors = {
+        s
+        for s in (request.headers.get("last-event-id"), request.query_params.get("after"))
+        if s is not None
+    }
+    require(len(cursors) <= 1)
+    cursor = next(iter(cursors), "0")
+    require(cursor.isascii() and cursor.isdigit() and len(cursor) <= 18)
+    start = int(cursor)
+    first = db.sql("SELECT min(seq) FROM events WHERE cid=?", cid).fetchone()[0]
+    require(
+        not first or start >= first - 1,
+        410,
+        "replay_gap",
+        "Reload the conversation and outstanding interactions.",
+    )
+    if request.query_params.get("poll") == "true":
+        return {"data": db.events(cid, start)}
+    subscribers = request.app.state.subscribers
+    require(subscribers.get(cid, 0) < svc.cfg.limits.subscribers, 429, "capacity", "Too many subscribers.")
+
+    async def generate():
+        subscribers[cid] = subscribers.get(cid, 0) + 1
+        offset = start
+        last = time.monotonic()
+        try:
+            while True:
+                try:
+                    svc.auth.current(w.kid)
+                    db.conv(cid, w.owner)
+                except Fault:
+                    return
+                batch = db.events(cid, offset)
+                for event in batch:
+                    offset = event["id"]
+                    yield f"id: {offset}\nevent: {event['type']}\ndata: {encode(event)}\n\n"
+                if not batch:
+                    if time.monotonic() - last >= svc.cfg.heartbeat_seconds:
+                        yield ": keepalive\n\n"
+                        last = time.monotonic()
+                    await asyncio.sleep(0.15)
+        finally:
+            subscribers[cid] -= 1
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
+
+
+@router.post("/files")
+async def upload(request: Request):
+    svc, w = context(request, "files:write")
+    async with request.form(max_files=1, max_fields=2, max_part_size=4096) as form:
+        f = form.get("file")
+        require(isinstance(f, UploadFile) and form.get("purpose") == "user_data", param="purpose")
+        data = await f.read(svc.cfg.limits.max_upload + 1)
+        return info(svc.files.write(w.owner, f.filename, data))
+
+
+@router.get("/files")
+async def files(request: Request):
+    svc, w = context(request, "files:read")
+    return listing(
+        [
+            info(row)
+            for row in svc.db.sql("SELECT * FROM files WHERE owner=? ORDER BY created DESC", w.owner)
+        ],
+        request,
+    )
+
+
+@router.get("/files/{fid}")
+async def metadata(fid: str, request: Request, response: Response):
+    svc, w = context(request, "files:read")
+    row = svc.files.row(w.owner, fid)
+    response.headers["ETag"] = f'"{row["revision"]}"'
+    return info(row)
+
+
+@router.get("/files/{fid}/content")
+async def download(fid: str, request: Request):
+    svc, w = context(request, "files:read")
+    return Response(
+        svc.files.read(svc.files.row(w.owner, fid)),
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": "attachment"},
+    )
+
+
+@router.delete("/files/{fid}")
+async def remove_file(fid: str, request: Request, cid: str | None = None):
+    svc, w = context(request, "files:write")
+    row = svc.files.row(w.owner, fid, cid)
+    if row["cid"]:
+        c = mutable(svc, w, row["cid"], request, file_version=True)
+        require(
+            version(request) == row["revision"],
+            409,
+            "revision_conflict",
+            "Set the file revision in If-Match.",
+        )
+        invalidate(c, svc)
+    svc.files.path(row).unlink(missing_ok=True)
+    svc.db.sql("DELETE FROM files WHERE id=?", fid)
+    return dict(id=fid, object="file", deleted=True)
+
+
+@router.delete("/harness/conversations/{cid}/files/{fid}")
+async def remove_working(cid: str, fid: str, request: Request):
+    return await remove_file(fid, request, cid)
+
+
+@router.put("/harness/conversations/{cid}/files/{fid}")
+async def replace(cid: str, fid: str, request: Request):
+    svc, w = context(request, "files:write")
+    data = await request.body()
+    row = svc.files.row(w.owner, fid, cid)
+    c = mutable(svc, w, cid, request, file_version=True)
+    require(version(request) == row["revision"], 409, "revision_conflict", "Set file revision in If-Match.")
+    result = svc.files.write(w.owner, row["path"], data, cid, replace=row)
+    invalidate(c, svc)
+    return info(result)
+
+
+@router.post("/harness/conversations/{cid}/attachments")
+async def attach(cid: str, request: Request):
+    svc, w = context(request, "files:write", "conversations:write")
+    data = await body(request)
+    c = mutable(svc, w, cid, request)
+    group = svc.files.prepare(w, data.get("attachments", [data]))
+    with svc.db.tx():
+        files = svc.files.attach(c, group)
+        invalidate(c, svc)
+    return {"data": [info(x) for x in files]}
+
+
+@router.get("/harness/conversations/{cid}/files")
+async def workspace(cid: str, request: Request):
+    svc, w = context(request, "files:read")
+    svc.db.conv(cid, w.owner)
+    return listing(
+        [
+            dict(info(r), path=r["path"], sha256=r["sha"], revision=r["revision"])
+            for r in svc.db.sql("SELECT * FROM files WHERE cid=? ORDER BY path", cid)
+        ],
+        request,
+    )
+
+
+@router.post("/harness/conversations/{cid}/archive")
+@router.post("/harness/conversations/{cid}/export")
+async def export(cid: str, request: Request):
+    portable = request.url.path.endswith("/export")
+    svc, w = context(request, "files:read", "conversations:export" if portable else "conversations:read")
+    c = mutable(svc, w, cid, request)
+    return Response(
+        svc.files.archive(c, portable),
+        media_type="application/zip",
+        headers={"Content-Disposition": "attachment"},
+    )
+
+
+@router.post("/harness/conversations/import")
+async def restore(request: Request):
+    svc, w = context(request, "conversations:import", "files:write")
+    content = unpack(await request.body(), svc.cfg.limits)
+    manifest = parse(content.pop("manifest.json", b""))
+    fields(manifest, {"format", "history", "plans", "model", "metadata"})
+    require(manifest.get("format") == 1 and all(n.startswith("workspace/") for n in content))
+    route = manifest.get("model")
+    require(
+        route is None or (isinstance(route, str) and route in w.policy.allowed_routes),
+        403,
+        "forbidden",
+        "Route not permitted.",
+    )
+    require(isinstance(manifest.get("metadata", {}), dict) and isinstance(manifest.get("plans", []), list))
+    check_content(manifest)
+    with svc.db.tx():
+        c = svc.db.new(w.owner, route, manifest.get("metadata"))
+        add_items(c, manifest.get("history", []), svc.cfg.limits.max_entries)
+        svc.files.attach(c, {safe(n[10:]): b for n, b in content.items()})
+        for plan in manifest.get("plans", []):
+            require(isinstance(plan, dict) and isinstance(plan.get("text"), str))
+            c["plans"].append(
+                dict(
+                    id=uid("plan"),
+                    revision=len(c["plans"]) + 1,
+                    text=plan["text"],
+                    approved=False,
+                    workspace_version=c["workspace_version"],
+                )
+            )
+        svc.db.save(c)
+    return conversation(c)

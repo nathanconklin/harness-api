@@ -1,0 +1,11 @@
+<service>
+  <id>HarnessAPI</id>
+  <name>Harness API</name>
+  <description>Private Harness API gateway</description>
+  <executable>%BASE%\runtime\Scripts\harness-admin.exe</executable>
+  <arguments>--config "%BASE%\harness.yaml" serve</arguments>
+  <startmode>Manual</startmode>
+  <log mode="roll" />
+  <stoptimeout>60sec</stoptimeout>
+  <onfailure action="restart" delay="20 sec"/>
+</service>

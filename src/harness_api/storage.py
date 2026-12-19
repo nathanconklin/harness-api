@@ -1,0 +1,299 @@
+"""Short, synchronous SQLite transactions. No lock or transaction spans an await."""
+
+import contextlib
+import json
+import os
+import sqlite3
+import tempfile
+from pathlib import Path
+
+from .common import Fault, digest, encode, found, require, uid
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS instance(name TEXT PRIMARY KEY,value TEXT);
+CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES owners(id), label TEXT,
+    policy TEXT, verifier BLOB, created REAL, expires REAL, revoked REAL, certificate TEXT);
+CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,owner TEXT REFERENCES owners(id),
+    rev INTEGER,modified REAL,data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ownership ON conversations(owner,modified);
+CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+    status TEXT,kid TEXT,created REAL,data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS run_order ON runs(cid,status,created);
+CREATE TABLE IF NOT EXISTS interactions(id TEXT PRIMARY KEY,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+    rid TEXT REFERENCES runs(id) ON DELETE CASCADE,status TEXT,data TEXT);
+CREATE TABLE IF NOT EXISTS outputs(id TEXT PRIMARY KEY,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+    rid TEXT,data TEXT);
+CREATE TABLE IF NOT EXISTS events(cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,seq INTEGER,
+    rid TEXT,ts REAL,kind TEXT,data TEXT,PRIMARY KEY(cid,seq));
+CREATE TABLE IF NOT EXISTS dispatch(id TEXT PRIMARY KEY,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+    rid TEXT,state TEXT,ts REAL);
+CREATE TABLE IF NOT EXISTS ledger(owner TEXT,key TEXT,fingerprint TEXT,result TEXT,PRIMARY KEY(owner,key));
+CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,owner TEXT,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+    path TEXT,sha TEXT,bytes INTEGER,created REAL,revision INTEGER,purpose TEXT, UNIQUE(cid,path));
+CREATE TABLE IF NOT EXISTS audit(ts REAL, key_id TEXT, action TEXT, resource TEXT, outcome TEXT);
+PRAGMA user_version=1;
+"""
+
+
+def atomic(path: Path, data: bytes):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+        if os.name == "posix":
+            d = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(d)
+            finally:
+                os.close(d)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+class InstanceLock:
+    def __init__(self, path):
+        self.fd = path.open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self.fd.seek(0)
+                msvcrt.locking(self.fd.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.fd.close()
+            raise RuntimeError("Another supervisor owns this data root.") from None
+
+    def close(self):
+        self.fd.close()
+
+
+class Store:
+    def __init__(self, settings, clock, supervisor=False):
+        self.settings = settings
+        self.clock = clock
+        self.root = settings.data_root
+        if settings.execution_profile == "wsl2":
+            from .platforms.wsl import require_native
+
+            require_native(self.root, settings.verifier_secret, settings.runtime_root)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix" and self.root.stat().st_mode & 0o077:
+            raise ValueError("Data root must be private (0700)")
+        self.lock = InstanceLock(self.root / "supervisor.lock") if supervisor else None
+        self.db = sqlite3.connect(
+            self.root / "harness.sqlite3", timeout=5, isolation_level=None, check_same_thread=False
+        )
+        self.db.row_factory = sqlite3.Row
+        self.sql("PRAGMA foreign_keys=ON")
+        self.sql("PRAGMA synchronous=EXTRA")
+        if self.sql("PRAGMA user_version").fetchone()[0] > 1:
+            raise ValueError("Database is newer than this service")
+        self.db.executescript(SCHEMA)
+
+    def close(self):
+        self.db.close()
+        if self.lock:
+            self.lock.close()
+
+    def sql(self, query, *args):
+        return self.db.execute(query, args)
+
+    @contextlib.contextmanager
+    def tx(self):
+        if self.db.in_transaction:
+            yield
+            return
+        self.sql("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def audit(self, kid, action, resource="", outcome="ok"):
+        self.sql("INSERT INTO audit VALUES(?,?,?,?,?)", self.clock.now(), kid, action, resource, outcome)
+
+    def new(self, owner, model=None, metadata=None):
+        cid = uid("conv")
+        c = dict(
+            id=cid,
+            owner=owner,
+            created_at=int(self.clock.now()),
+            rev=0,
+            model=model,
+            metadata=metadata or {},
+            history=[],
+            plans=[],
+            grants=[],
+            generation=0,
+            last_invocation=None,
+            shutdown=None,
+            recovery=None,
+            workspace_version=0,
+        )
+        for sub in ("workspace/uploads", "workspace/artifacts", "context", "sessions", "state", "events"):
+            (self.root / "conversations" / cid / sub).mkdir(parents=True, mode=0o700)
+        self.sql("INSERT INTO conversations VALUES(?,?,?,?,?)", cid, owner, 0, self.clock.now(), encode(c))
+        self.event(cid, None, "conversation.created", {"model": model})
+        return c
+
+    def conv(self, cid, owner=None):
+        row = self.sql(
+            "SELECT data FROM conversations WHERE id=? AND (? IS NULL OR owner=?)", cid, owner, owner
+        ).fetchone()
+        return json.loads(found(row)[0])
+
+    def save(self, c, touch=True):
+        old = c["rev"]
+        c["rev"] += 1
+        changed = self.sql(
+            """UPDATE conversations SET rev=?, data=?, modified=CASE WHEN ? THEN ? ELSE modified END
+                WHERE id=? AND rev=?""",
+            c["rev"],
+            encode(c),
+            touch,
+            self.clock.now(),
+            c["id"],
+            old,
+        )
+        require(changed.rowcount == 1, 409, "revision_conflict", "Conversation changed. Reload it first.")
+
+    def run(self, rid, owner=None):
+        row = self.sql(
+            """SELECT r.data FROM runs r JOIN conversations c ON r.cid=c.id
+           WHERE r.id=? AND (? IS NULL OR c.owner=?)""",
+            rid,
+            owner,
+            owner,
+        ).fetchone()
+        return json.loads(found(row)[0])
+
+    def put_run(self, r):
+        self.sql(
+            """INSERT INTO runs VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            status=excluded.status,kid=excluded.kid,data=excluded.data""",
+            r["id"],
+            r["conversation_id"],
+            r["status"],
+            r["kid"],
+            r["created_at"],
+            encode(r),
+        )
+
+    def pending(self, cid):
+        return [
+            json.loads(x[0])
+            for x in self.sql(
+                """SELECT data FROM runs WHERE cid=?
+          AND status NOT IN ('completed','failed','cancelled') ORDER BY rowid""",
+                cid,
+            )
+        ]
+
+    def interaction(self, iid, owner):
+        row = self.sql(
+            """SELECT i.data FROM interactions i JOIN conversations c ON i.cid=c.id
+            WHERE i.id=? AND c.owner=?""",
+            iid,
+            owner,
+        ).fetchone()
+        return json.loads(found(row)[0])
+
+    def put_interaction(self, i):
+        self.sql(
+            """INSERT INTO interactions VALUES(?,?,?,?,?) ON CONFLICT(id)
+          DO UPDATE SET status=excluded.status,data=excluded.data""",
+            i["id"],
+            i["conversation_id"],
+            i["run_id"],
+            i["status"],
+            encode(i),
+        )
+
+    def event(self, cid, rid, kind, data=None):
+        self.sql(
+            """INSERT INTO events SELECT ?,coalesce(max(seq),0)+1,?,?,?,? FROM events WHERE cid=?""",
+            cid,
+            rid,
+            self.clock.now(),
+            kind,
+            encode(data or {}),
+            cid,
+        )
+
+    def events(self, cid, after, limit=100):
+        return [
+            dict(
+                id=row["seq"],
+                type=row["kind"],
+                conversation_id=cid,
+                run_id=row["rid"],
+                created_at=row["ts"],
+                data=json.loads(row["data"]),
+            )
+            for row in self.sql(
+                "SELECT * FROM events WHERE cid=? AND seq>? ORDER BY seq LIMIT ?", cid, after, limit
+            )
+        ]
+
+    def output(self, oid, owner):
+        row = found(
+            self.sql(
+                """SELECT o.* FROM outputs o JOIN conversations c ON o.cid=c.id
+         WHERE o.id=? AND c.owner=?""",
+                oid,
+                owner,
+            ).fetchone()
+        )
+        return row["cid"], json.loads(row["data"])
+
+    def dedup(self, owner, key, value, operation):
+        if not key:
+            return operation(), False
+        require(0 < len(key) <= 200 and key.isprintable(), param="Idempotency-Key")
+        ident = digest(key)
+        fingerprint = digest(value)
+        with self.tx():
+            cached = self.sql("SELECT * FROM ledger WHERE owner=? AND key=?", owner, ident).fetchone()
+            if cached:
+                require(
+                    cached["fingerprint"] == fingerprint,
+                    409,
+                    "idempotency_conflict",
+                    "Use a new idempotency key for a different request.",
+                )
+                return json.loads(cached["result"]), True
+            result = operation()
+            self.sql("INSERT INTO ledger VALUES(?,?,?,?)", owner, ident, fingerprint, encode(result))
+            return result, False
+
+    def workspace(self, cid):
+        return self.root / "conversations" / cid / "workspace"
+
+    def checkpoint(self, cid):
+        c = self.conv(cid)
+        record = {
+            "revision": c["rev"],
+            "history_hash": digest(c["history"]),
+            "workspace": c["workspace_version"],
+            "pending": [r["id"] for r in self.pending(cid)],
+            "generation": c["generation"],
+        }
+        try:
+            atomic(self.workspace(cid).parent / "state" / "checkpoint.json", encode(record).encode())
+        except OSError as e:
+            c["recovery"] = "blocked"
+            self.save(c)
+            raise Fault(
+                503, "checkpoint_failed", "Checkpoint failed. Inspect storage before continuing."
+            ) from e
