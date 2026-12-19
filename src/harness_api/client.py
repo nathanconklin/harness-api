@@ -6,32 +6,26 @@ import os
 import ssl
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 
+from .profiles import Profiles, account, valid
 
-def client():
-    base = os.environ.get("HARNESS_BASE_URL", "").rstrip("/")
-    target = urlsplit(base)
-    key = os.environ.get("HARNESS_API_KEY")
-    if not key and base:
+
+def client(profile=None):
+    profile = profile or os.getenv("HARNESS_PROFILE")
+    connection = Profiles().connection(profile)
+    base = connection["base"]
+    key = None if profile else os.getenv("HARNESS_API_KEY")
+    if not key:
         import keyring
 
-        key = keyring.get_password("Harness API", base)
-    if (
-        target.scheme != "https"
-        or not target.hostname
-        or target.path != "/v1"
-        or target.query
-        or target.fragment
-        or target.username
-        or not key
-    ):
-        raise SystemExit("Configure HARNESS_BASE_URL (https://host/v1) and HARNESS_API_KEY.")
-    ctx = ssl.create_default_context(cafile=os.environ.get("HARNESS_CA"))
-    if os.getenv("HARNESS_CERT"):
-        ctx.load_cert_chain(os.environ["HARNESS_CERT"], os.environ["HARNESS_PRIVATE_KEY"])
+        key = keyring.get_password("Harness API", account(profile, base))
+    if not key:
+        raise SystemExit("Run harness-client credentials for this connection.")
+    ctx = ssl.create_default_context(cafile=connection.get("ca"))
+    if connection.get("cert"):
+        ctx.load_cert_chain(connection["cert"], connection["private_key"])
     return httpx.Client(
         base_url=base + "/",
         headers={"Authorization": "Bearer " + key},
@@ -44,6 +38,7 @@ def client():
 
 def main():
     p = argparse.ArgumentParser(prog="harness-client")
+    p.add_argument("--profile", default=os.getenv("HARNESS_PROFILE"))
     sub = p.add_subparsers(dest="command", required=True)
     for cmd in ("models", "conversations", "sessions", "create"):
         sub.add_parser(cmd)
@@ -63,11 +58,17 @@ def main():
         "recovery",
         "approve",
         "export",
+        "archive",
+        "inspect",
+        "watch",
+        "ack",
+        "revoke-grants",
+        "imported",
         "download",
     ):
         q = sub.add_parser(cmd)
         q.add_argument("id")
-        if cmd in ("download", "export"):
+        if cmd in ("download", "export", "archive"):
             q.add_argument("--output", required=True)
         if cmd == "approve":
             q.add_argument("plan")
@@ -83,13 +84,55 @@ def main():
         if cmd in ("chat", "plan", "goal"):
             q.add_argument("--model")
         if cmd == "attach":
-            q.add_argument("--extract", action="store_true")
+            fmt = q.add_mutually_exclusive_group()
+            fmt.add_argument("--extract", action="store_true")
+            fmt.add_argument("--text", action="store_true")
         if cmd == "decide":
             q.add_argument("--digest", required=True)
+    sub.add_parser("dashboard").add_argument("operation", nargs="?", choices=["pair"])
     sub.add_parser("credentials")
     sub.add_parser("upload").add_argument("file", type=Path)
+    sub.add_parser("import").add_argument("file", type=Path)
+    sub.add_parser("profiles")
+    sub.add_parser("bookmarks")
+    profile = sub.add_parser("profile")
+    profile.add_argument("name")
+    profile.add_argument("url")
+    for field in ("ca", "cert", "private-key"):
+        profile.add_argument("--" + field)
+    bookmark = sub.add_parser("bookmark")
+    bookmark.add_argument("name")
+    bookmark.add_argument("id")
     args = p.parse_args()
     cmd = args.command
+    saved = Profiles()
+    if cmd == "profile":
+        return saved.add(args)
+    if cmd in ("profiles", "bookmarks"):
+        print(
+            json.dumps(
+                saved.data["profiles"] if cmd == "profiles" else saved.aliases(args.profile), indent=2
+            )
+        )
+        return
+    if cmd == "dashboard":
+        with client(args.profile) as api:
+            if args.operation == "pair":
+                import sys
+
+                if not sys.stdout.isatty():
+                    raise SystemExit("Use a private interactive terminal for pairing.")
+                r = api.post("harness/dashboard/pair")
+                if not r.is_success:
+                    raise SystemExit(r.json()["error"]["message"])
+                print(
+                    f"Open {api.base_url.copy_with(path='/dashboard')} and enter {r.json()['code']} within five minutes."
+                )
+            else:
+                from .terminal import Dashboard
+
+                Dashboard(api).run()
+        return
     if cmd == "credentials":
         import getpass
 
@@ -97,20 +140,26 @@ def main():
 
         from .security import TOKEN
 
-        base = os.environ.get("HARNESS_BASE_URL", "").rstrip("/")
-        if not base.startswith("https://") or not base.endswith("/v1"):
-            p.error("Set HARNESS_BASE_URL")
+        base = saved.connection(args.profile)["base"]
         secret = getpass.getpass("Harness API key: ")
         if not TOKEN.fullmatch(secret):
             p.error("Invalid key format")
-        keyring.set_password("Harness API", base, secret)
+        keyring.set_password("Harness API", account(args.profile, base), secret)
         return
     resource = getattr(args, "id", "")
+    if resource.startswith("@"):
+        resource = saved.aliases(args.profile).get(resource[1:])
+        if not resource:
+            p.error("Unknown bookmark for this connection")
     if resource and not resource.replace("_", "").replace("-", "").isalnum():
         p.error("Invalid resource ID")
+    if cmd == "bookmark":
+        saved.aliases(args.profile)[valid(args.name)] = resource
+        return saved.save()
     ext = "harness/conversations/" + resource
     path = {
         "models": "models",
+        "imported": ext + "/imported",
         "conversations": "harness/conversations",
         "sessions": "harness/sessions",
         "show": "conversations/" + resource + "/items?order=asc",
@@ -121,10 +170,38 @@ def main():
         "download": "files/" + resource + "/content",
         "session": "harness/sessions/" + resource,
     }
-    with client() as api:
+    with client(args.profile) as api:
         api.headers["Idempotency-Key"] = str(uuid.uuid4())
         if cmd in path:
             r = api.get(path[cmd])
+        elif cmd == "watch":
+            import time
+
+            previous = None
+            while True:
+                r = api.get("harness/runs/" + resource)
+                if not r.is_success:
+                    break
+                state = r.json()
+                if state != previous:
+                    print(json.dumps(state, indent=2), flush=True)
+                    previous = state
+                if state["status"] not in ("queued", "running"):
+                    return
+                time.sleep(1)
+        elif cmd == "import":
+            with args.file.open("rb") as stream:
+                r = api.post(
+                    "harness/conversations/import",
+                    content=stream,
+                    headers={"content-type": "application/zip"},
+                )
+        elif cmd == "inspect":
+            r = api.post("harness/files/" + resource + "/inspect")
+        elif cmd == "ack":
+            r = api.post("harness/interactions/" + resource + "/ack")
+        elif cmd == "revoke-grants":
+            r = api.delete(ext + "/grants")
         elif cmd == "events":
             with api.stream("GET", ext + "/events", params={"after": args.after}) as stream:
                 stream.raise_for_status()
@@ -137,7 +214,10 @@ def main():
             with args.file.open("rb") as f:
                 r = api.post("files", files={"file": (args.file.name, f)}, data={"purpose": "user_data"})
         elif cmd == "attach":
-            r = api.post(ext + "/attachments", json={"file_id": args.input, "extract": args.extract})
+            r = api.post(
+                ext + "/attachments",
+                json={"file_id": args.input, "extract": args.extract, "text": args.text},
+            )
         elif cmd in ("start", "stop", "restart"):
             r = api.post("harness/sessions/" + resource + "/" + cmd)
         elif cmd in ("pause", "cancel", "resume"):
@@ -145,10 +225,11 @@ def main():
             if cmd == "resume" and args.workspace_digest:
                 payload["workspace_digest"] = args.workspace_digest
             r = api.post("harness/runs/" + resource + "/" + cmd, json=payload)
-        elif cmd == "export":
-            r = api.post(ext + "/export")
+        elif cmd in ("export", "archive"):
+            r = api.post(ext + "/" + cmd)
         elif cmd == "approve":
             pid, revision = args.plan.split("@")
+            valid(pid)
             r = api.post(
                 "harness/plans/" + pid + "/approve",
                 json=dict(conversation_id=resource, revision=int(revision)),
@@ -169,7 +250,7 @@ def main():
             r = api.post(ext + "/runs", json=payload)
         if not r.is_success:
             raise SystemExit(f"HTTP {r.status_code}: {r.json()['error']['message']}")
-        if cmd in ("download", "export"):
+        if cmd in ("download", "export", "archive"):
             with open(args.output, "xb") as stream:
                 stream.write(r.content)
         else:

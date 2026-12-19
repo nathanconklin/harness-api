@@ -18,18 +18,28 @@ server:
   trusted_hosts: [localhost, "127.0.0.1", "<PRIVATE_DNS_NAME>"]
   certificate: "<ABSOLUTE_TLS_CERTIFICATE_PATH>"
   private_key: "<ABSOLUTE_TLS_PRIVATE_KEY_PATH>"
+  # Optional trusted CA bundle for the launcher's localhost HTTPS client.
+  dashboard_ca: null
   client_ca: null
+# Optional second TLS listener. Review docs/operations.md before enabling.
+internet:
+  enabled: false
+  hostname: ""
+  port: 9444
+  certificate: null
+  private_key: null
+  client_ca: null
+  client_crl: null
+  connections: 32
+  active_per_device: 4
+  requests_per_minute: 60
+  body_seconds: 30
 isolation:
+  # Install the reviewed scripts/codex-cli-linux.py in native Linux storage.
   launcher:
     wsl2: "<WSL_ISOLATION_LAUNCHER>"
-    linux: "<LINUX_ISOLATION_LAUNCHER>"
-    windows: "<WINDOWS_ISOLATION_LAUNCHER>"
-    macos: "<MACOS_ISOLATION_LAUNCHER>"
   launcher_sha256:
     wsl2: "<SHA256>"
-    windows: "<SHA256>"
-    linux: "<SHA256>"
-    macos: "<SHA256>"
   qualification: "<PROTECTED_QUALIFICATION_REPORT>"
   memory_mib: 4096
   processes: 128
@@ -66,18 +76,15 @@ defaults:
   responses: harness-api-codex
   images: harness-api-codex-image
 aliases:
-  harness-api-agy: harness-api-antigravity
   harness-api/codex: harness-api-codex
-  harness-api/claude: harness-api-claude
-  harness-api/antigravity: harness-api-antigravity
-  harness-api/agy: harness-api-antigravity
   harness-api/codex-image: harness-api-codex-image
 key_policies:
+  # Remove dashboard:host to disable same-user standalone Codex observation.
   personal:
-    scopes: [models:read, conversations:read, conversations:write, conversations:delete, conversations:export,
+    scopes: [dashboard:read, dashboard:host, models:read, conversations:read, conversations:write, conversations:delete, conversations:export,
       conversations:import, files:read, files:write, runs:execute, runs:control, interactions:answer,
       permissions:decide, plans:approve, settings:override_model, settings:override_effort, sessions:control]
-    allowed_routes: [harness-api-codex, harness-api-claude, harness-api-antigravity, harness-api-codex-image]
+    allowed_routes: [harness-api-codex, harness-api-codex-image]
     max_concurrent_runs: 2
     max_goal_seconds: 7200
     max_daily_images: 20
@@ -93,9 +100,9 @@ key_policies:
 harnesses:
   codex:
     enabled: true
-    executable: {wsl2: "<LINUX_CODEX>", linux: "<LINUX_CODEX>", windows: "<WINDOWS_CODEX>", macos: "<MACOS_CODEX>"}
+    executable: {wsl2: "<LINUX_CODEX>"}
     qualified_version: "0.179.0"
-    credential_ref: "<CODEX_PERSONAL_LOGIN_REFERENCE>"
+    credential_ref: "<ABSOLUTE_PRIVATE_CODEX_PROFILE_DIRECTORY>"
     default_model: "<CODEX_MODEL>"
     default_reasoning_effort: medium
     allow_model_override: true
@@ -105,27 +112,3 @@ harnesses:
       "<ALTERNATE_CODEX_MODEL>": {efforts: [provider_default, medium, high], default_effort: high}
     image_orchestrator: "<CODEX_MODEL>"
     image_generator: "<VERIFIED_IMAGE_GENERATOR>"
-  claude:
-    enabled: true
-    executable: {wsl2: "<LINUX_CLAUDE>", linux: "<LINUX_CLAUDE>", windows: "<WINDOWS_CLAUDE>", macos: "<MACOS_CLAUDE>"}
-    qualified_version: "2.1.352"
-    credential_ref: "<CLAUDE_PERSONAL_LOGIN_REFERENCE>"
-    default_model: "<CLAUDE_MODEL>"
-    default_reasoning_effort: provider_default
-    allow_model_override: true
-    allow_effort_override: true
-    models:
-      "<CLAUDE_MODEL>": {efforts: [provider_default, low, medium, high]}
-      "<ALTERNATE_CLAUDE_MODEL>": {efforts: [provider_default, high], default_effort: high}
-  antigravity:
-    enabled: true
-    executable: {wsl2: "<LINUX_AGY>", linux: "<LINUX_AGY>", windows: "<WINDOWS_AGY>", macos: "<MACOS_AGY>"}
-    qualified_version: "1.6.0"
-    credential_ref: "<AGY_PERSONAL_LOGIN_REFERENCE>"
-    default_model: "<AGY_MODEL>"
-    default_reasoning_effort: provider_default
-    allow_model_override: true
-    allow_effort_override: true
-    models:
-      "<AGY_MODEL>": {efforts: [provider_default, low, medium, high]}
-      "<FIXED_AGY_MODEL>": {efforts: [provider_default]}

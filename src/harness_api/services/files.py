@@ -3,45 +3,19 @@
 import base64
 import io
 import os
-import re
 import shutil
 import stat
 import struct
-import tarfile
 import unicodedata
 import zipfile
 import zlib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from ..common import Fault, digest, encode, found, require, uid
 from ..security import SENSITIVE
 from ..storage import atomic
-
-RESERVED = re.compile(r"^(?:aux|con|prn|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)", re.I)
-BLOCKED = {".git", ".claude", ".codex", ".agents", ".gemini", ".mcp.json", ".env", ".ssh", ".aws"}
-
-
-def safe(name):
-    require(
-        isinstance(name, str) and 0 < len(name) <= 512 and name == unicodedata.normalize("NFC", name),
-        400,
-        "unsafe_path",
-        "Invalid or noncanonical filename.",
-    )
-    for part in name.split("/"):
-        require(
-            part
-            and not part.endswith((".", " "))
-            and not RESERVED.match(part)
-            and not re.search(r'[<>:"\\|?*\x00-\x1f]', part)
-            and len(part.encode()) <= 240
-            and part.casefold() not in BLOCKED
-            and not part.casefold().startswith(".env."),
-            400,
-            "unsafe_path",
-            "Unsafe or reserved path.",
-        )
-    return name
+from .packing import safe
+from .packing import unpack as unpack_members
 
 
 def local(root, name):
@@ -106,68 +80,9 @@ def clean_bytes(data):
 
 
 def unpack(data, limits):
-    entries = {}
-    names = set()
-    total = 0
-
-    def check(name, size, isdir):
-        nonlocal total
-        total += size
-        name = safe(name.rstrip("/") if isdir else name)
-        require(name.casefold() not in names, 409, "collision", "Duplicate archive path.")
-        names.add(name.casefold())
-        require(
-            len(names) <= limits.max_entries
-            and total <= min(limits.max_expanded, limits.max_ratio * len(data))
-            and 0 <= size <= limits.max_upload,
-            413,
-            "archive_limit",
-            "Archive limit exceeded.",
-        )
-        return name
-
-    try:
-        stream = io.BytesIO(data)
-        if zipfile.is_zipfile(stream):
-            with zipfile.ZipFile(stream) as archive:
-                for entry in archive.infolist():
-                    kind = stat.S_IFMT(entry.external_attr >> 16)
-                    require(
-                        kind in (0, stat.S_IFREG, stat.S_IFDIR)
-                        and not entry.flag_bits & 1
-                        and entry.orig_filename == entry.filename,
-                        400,
-                        "archive_member",
-                        "Unsafe archive member.",
-                    )
-                    name = check(entry.filename, entry.file_size, entry.is_dir())
-                    if not entry.is_dir():
-                        entries[name] = archive.read(entry)
-        else:
-            stream.seek(0)
-            with tarfile.open(fileobj=stream, mode="r:") as archive:
-                for member in archive:
-                    require(
-                        (member.isfile() or member.isdir()) and not member.issparse(),
-                        400,
-                        "archive_member",
-                        "Unsafe archive member.",
-                    )
-                    name = check(member.name, member.size, member.isdir())
-                    if member.isfile():
-                        entries[name] = archive.extractfile(member).read(member.size)
-    except (OSError, ValueError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, zlib.error, EOFError):
-        raise Fault(400, "bad_archive", "Expected a valid ZIP or uncompressed TAR.") from None
-    filenames = {key.casefold() for key in entries}
-    for name, content in entries.items():
-        clean_bytes(content)
-        require(
-            not any(str(parent).casefold() in filenames for parent in PurePosixPath(name).parents),
-            400,
-            "collision",
-            "A file shadows a directory.",
-        )
-    require(entries, 400, "empty_archive", "Archive contains no files.")
+    entries = unpack_members(data, limits)
+    for body in entries.values():
+        clean_bytes(body)
     return entries
 
 
@@ -249,7 +164,7 @@ class Files:
             self.db.event(cid, None, "file.updated", {"file_id": fid, "path": name})
         return self.row(owner, fid)
 
-    def prepare(self, who, refs):
+    def prepare(self, who, refs, prepared=None):
         require(isinstance(refs, list) and len(refs) <= 64, param="attachments")
         if refs:
             who.need("files:read", "files:write")
@@ -258,13 +173,17 @@ class Files:
         for ref in refs:
             require(
                 isinstance(ref, dict)
-                and not set(ref) - {"file_id", "extract"}
+                and not set(ref) - {"file_id", "extract", "text"}
                 and isinstance(ref.get("file_id"), str)
             )
             row = self.row(who.owner, ref["file_id"])
-            data = self.read(row)
-            require(type(ref.get("extract", False)) is bool)
-            group = unpack(data, self.limits) if ref.get("extract") else {Path(row["path"]).name: data}
+            require(all(type(ref.get(k, False)) is bool for k in ("extract", "text")))
+            if ref.get("extract") or ref.get("text"):
+                result = (prepared or {}).get(row["id"])
+                require(result and result[0] == row["sha"], 409, "file_changed", "Retry attachment.")
+                group = result[1]
+            else:
+                group = {Path(row["path"]).name: self.read(row)}
             for name, body in group.items():
                 require(name.casefold() not in seen, 409, "collision", "Duplicate attachment.")
                 seen.add(name.casefold())
@@ -304,10 +223,11 @@ class Files:
         size = 0
         with zipfile.ZipFile(output, "w") as z:
             if portable:
-                manifest = {k: c[k] for k in ("model", "metadata", "history")}
-                manifest["plans"] = [{"text": p["text"], "revision": p["revision"]} for p in c["plans"]]
-                manifest["format"] = 1
+                from .portable import snapshot
+
+                manifest = snapshot(self.db, c)
                 records = encode(manifest).encode()
+                require(len(records) <= self.limits.max_upload, 413, "export_limit", "Manifest too large.")
                 clean_bytes(records)
                 z.writestr("manifest.json", records)
             for row in self.db.sql("SELECT * FROM files WHERE cid=?", c["id"]):
@@ -316,6 +236,12 @@ class Files:
                 size += len(data)
                 require(size <= self.limits.max_expanded, 413, "export_limit", "Export exceeds limit.")
                 z.writestr(("workspace/" if portable else "") + row["path"], data)
+        require(
+            not portable or output.tell() <= self.limits.max_upload,
+            413,
+            "export_limit",
+            "Export exceeds the import limit.",
+        )
         return output.getvalue()
 
     def delete_conversation(self, c):
@@ -368,7 +294,7 @@ def validate_image(encoded, size, limits, fixture=False):
             img.load()
             resize = size == "1024x1024" and img.size != (1024, 1024)
             # Normalize to a fresh opaque PNG. Strip untrusted profiles and metadata.
-            if resize or img.format != "PNG" or img.mode != "RGB" or img.info:
+            if not fixture or resize or img.format != "PNG" or img.mode != "RGB" or img.info:
                 canvas = Image.new("RGB", (1024, 1024) if resize else (w, h), "white")
                 img = img.convert("RGBA")
                 if resize:

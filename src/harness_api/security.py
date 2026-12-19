@@ -131,6 +131,7 @@ class Auth:
             and row
             and (
                 row["certificate"] is None
+                and certificate is None
                 and self.db.settings.server.access != "internet"
                 or certificate
                 and certificate == row["certificate"]

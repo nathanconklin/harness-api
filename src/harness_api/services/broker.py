@@ -79,4 +79,7 @@ async def fetch(cfg, lock, source, package):
         "hash_mismatch",
         "Dependency integrity check failed.",
     )
+    from .parsing import isolated
+
+    await isolated(cfg, bytes(content))
     return sha, bytes(content)

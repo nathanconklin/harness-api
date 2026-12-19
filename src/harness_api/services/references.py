@@ -25,6 +25,10 @@ def describe(cfg, label):
         cfg.server.private_key,
         cfg.server.certificate,
         cfg.server.client_ca,
+        cfg.internet.private_key,
+        cfg.internet.certificate,
+        cfg.internet.client_ca,
+        cfg.internet.client_crl,
     ]
     forbidden.extend(h.credential_ref for h in cfg.harnesses.values() if h.credential_ref.startswith("/"))
     require(

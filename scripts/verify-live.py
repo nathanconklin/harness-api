@@ -3,7 +3,10 @@
 import argparse
 import base64
 import hashlib
+import json
+import secrets
 import struct
+import time
 import uuid
 
 from harness_api.client import client
@@ -13,6 +16,80 @@ from harness_api.config import IMAGE, ROUTES
 def require(value, message):
     if not value:
         raise SystemExit(message)
+
+
+def workspace_test(api, reviewer, route):
+    """Synthetic, retained project. The operator must inspect every command before approval."""
+    marker = secrets.token_hex(16)
+
+    def call(connection, method, path, **kwargs):
+        result = connection.request(method, path, **kwargs)
+        require(result.is_success, f"{method} {path} returned HTTP {result.status_code}.")
+        return result
+
+    upload = call(
+        api, "POST", "files", data={"purpose": "user_data"}, files={"file": ("source.txt", marker)}
+    ).json()
+    first = call(
+        api,
+        "POST",
+        "responses",
+        json={
+            "model": route,
+            "input": "/plan Copy uploads/source.txt to result.txt byte for byte. Propose a read-only cmp check. Do not print file contents.",
+            "harness": {"attachments": [{"file_id": upload["id"]}]},
+        },
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    cid = first.headers["x-harness-conversation-id"]
+    path = "harness/conversations/" + cid
+    print("Retained test project", cid)
+    call(api, "POST", "harness/sessions/" + cid + "/stop")
+    items = call(reviewer, "GET", "harness/conversations?limit=100").json()["data"]
+    record = next((c for c in items if c["id"] == cid), None)
+    require(
+        record and record["plans"],
+        "A plan is not ready. Review outstanding interactions with the owner key.",
+    )
+    plan = record["plans"][-1]
+    print(json.dumps(plan, indent=2, ensure_ascii=True))
+    require(plan.get("checks"), "No independent checks were proposed.")
+    require(
+        input("Review commands and criteria. Type approve to run this project > ") == "approve",
+        "Stopped before approval.",
+    )
+    call(
+        reviewer,
+        "POST",
+        "harness/plans/" + plan["id"] + "/approve",
+        json={"conversation_id": cid, "revision": plan["revision"]},
+    )
+    run = call(
+        api, "POST", path + "/runs", json={"input": "/goal"}, headers={"Idempotency-Key": str(uuid.uuid4())}
+    ).json()
+    deadline = time.monotonic() + 1800
+    while run["status"] in ("queued", "running") and time.monotonic() < deadline:
+        time.sleep(1)
+        run = call(reviewer, "GET", "harness/runs/" + run["id"]).json()
+    require(
+        run["status"] == "completed" and run["steps"][-1]["status"] == "verified",
+        "Goal incomplete. Inspect the retained project and run before continuing.",
+    )
+    files = call(reviewer, "GET", path + "/files").json()["data"]
+    result = next((row for row in files if row["path"] == "result.txt"), None)
+    require(
+        result and call(reviewer, "GET", "files/" + result["id"] + "/content").content == marker.encode(),
+        "Output failed independent byte comparison.",
+    )
+    call(api, "POST", "harness/sessions/" + cid + "/stop")
+    data = call(reviewer, "POST", path + "/export").content
+    imported = call(reviewer, "POST", "harness/conversations/import", content=data).json()["id"]
+    copied = call(api, "GET", "harness/conversations/" + imported + "/files").json()["data"]
+    require(
+        any(x["path"] == "result.txt" and x["sha256"] == result["sha256"] for x in copied),
+        "Import mismatch.",
+    )
+    print("Verified result and imported copy", imported)
 
 
 def main():
@@ -25,7 +102,18 @@ def main():
         required=True,
         help="Use the authenticated live provider and retain its conversation",
     )
+    p.add_argument(
+        "--workspace",
+        action="store_true",
+        help="Use additional real requests for a retained project, plan review, goal and portable copy",
+    )
+    p.add_argument(
+        "--second-profile",
+        help="Named same-owner harness-client profile for independent approval and download",
+    )
     args = p.parse_args()
+    require(not args.workspace or args.model != IMAGE, "Choose a text route for workspace checks.")
+    require(not args.second_profile or args.workspace, "Use --workspace for the second device.")
     with client() as api:
 
         def request(method, path, **kwargs):
@@ -113,6 +201,16 @@ def main():
                 "Conversation context check failed.",
             )
             request("POST", session + "/stop")
+        if args.workspace:
+            if args.second_profile:
+                with client(args.second_profile) as reviewer:
+                    require(
+                        api.headers["authorization"] != reviewer.headers["authorization"],
+                        "Use distinct device keys.",
+                    )
+                    workspace_test(api, reviewer, args.model)
+            else:
+                workspace_test(api, api, args.model)
         print("Passed", args.profile, args.model, "Retained conversation", cid)
 
 

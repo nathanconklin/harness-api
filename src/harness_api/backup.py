@@ -7,7 +7,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from .common import require
+from .common import digest, encode, parse, require
 from .services.files import read_file
 from .storage import InstanceLock, atomic
 
@@ -31,7 +31,23 @@ def backup(settings, destination, key_path, restore=False):
         root.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root.parent) as folder:
             with zipfile.ZipFile(io.BytesIO(payload)) as z:
+                require("harness.sqlite3" in z.namelist() and len(z.namelist()) == len(set(z.namelist())))
+                meta = parse(z.read("backup.json")) if "backup.json" in z.namelist() else None
+                if meta:
+                    require(
+                        meta["format"] == 2 and meta["schema"] <= 2,
+                        409,
+                        "backup_version",
+                        "Unsupported backup format.",
+                    )
+                    require(
+                        meta["files"].keys()
+                        == {n for n in z.namelist() if n != "backup.json" and not n.endswith("/")}
+                    )
                 for name in z.namelist():
+                    if name == "backup.json":
+                        continue
+                    require(name == "harness.sqlite3" or name.startswith(("staging/", "conversations/")))
                     require(
                         not name.startswith("/")
                         and "\\" not in name
@@ -41,10 +57,22 @@ def backup(settings, destination, key_path, restore=False):
                     if name.endswith("/"):
                         (Path(folder) / name).mkdir(mode=0o700, parents=True, exist_ok=True)
                     else:
-                        atomic(Path(folder) / name, z.read(name))
+                        content = z.read(name)
+                        require(not meta or meta["files"][name] == digest(content))
+                        atomic(Path(folder) / name, content)
             db = sqlite3.connect(Path(folder) / "harness.sqlite3")
             try:
                 require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
+                require(db.execute("PRAGMA user_version").fetchone()[0] <= 2)
+                require(not db.execute("PRAGMA foreign_key_check").fetchone())
+                for cid, raw in db.execute("SELECT id,data FROM conversations").fetchall():
+                    record = parse(raw)
+                    record["grants"] = []
+                    for plan in record["plans"]:
+                        plan["approved"] = False
+                        plan.pop("approved_by", None)
+                    record.pop("native", None)
+                    db.execute("UPDATE conversations SET data=? WHERE id=?", (encode(record), cid))
                 db.execute("UPDATE keys SET revoked=unixepoch() WHERE revoked IS NULL")
                 db.commit()
             finally:
@@ -61,9 +89,12 @@ def backup(settings, destination, key_path, restore=False):
             dst = sqlite3.connect(snapshot)
             try:
                 src.backup(dst)
+                schema = dst.execute("PRAGMA user_version").fetchone()[0]
+                require(schema <= 2 and dst.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
             finally:
                 src.close()
                 dst.close()
+            checksums = {"harness.sqlite3": digest(snapshot.read_bytes())}
             z.write(snapshot, "harness.sqlite3")
             for prefix in ("conversations", "staging"):
                 for path in (root / prefix).rglob("*"):
@@ -72,7 +103,22 @@ def backup(settings, destination, key_path, restore=False):
                     if path.is_dir():
                         z.writestr(name + "/", b"")
                     else:
-                        z.writestr(name, read_file(path, settings.limits.max_workspace))
+                        content = read_file(path, settings.limits.max_workspace)
+                        checksums[name] = digest(content)
+                        z.writestr(name, content)
+            z.writestr(
+                "backup.json",
+                encode(
+                    dict(
+                        format=2,
+                        schema=schema,
+                        profile=settings.execution_profile,
+                        configuration_digest=digest(settings.model_dump(mode="json")),
+                        version="0.4.0",
+                        files=checksums,
+                    )
+                ),
+            )
         nonce = os.urandom(12)
         atomic(target, nonce + aes.encrypt(nonce, stream.getvalue(), tag))
     finally:

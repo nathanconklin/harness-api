@@ -1,21 +1,46 @@
 # Verification report
 
+The primary live command is `.\start.ps1` in PowerShell from the project root. It uses one short Codex request per launch. See [setup and troubleshooting](operations.md#start-the-app).
+
 This is an evaluation build. No live provider or operating-system isolation claim follows from an offline result.
 
 | Check | Result in this workspace |
 | --- | --- |
 | WSL 2 profile detection and configuration | Detected Linux 6.18.33.2-microsoft-standard-WSL2 with Python 3.14.4. Example live discovery correctly advertised zero qualified routes |
-| Offline contract suite | 58 tests passed, including all registered routes for missing and malformed authentication, a shutdown race, rotation and interrupted workspace review |
+| Offline contract suite | 144 tests passed, including authorization, revocation, idle expiry, pairing, terminal rendering, CLI reuse, context recovery, mismatched completions and goal verification |
 | Official Python SDK | Passed in-process with OpenAI Python 3.6.0, ASGI transport and fixture harnesses. Includes alias lookup, Chat, Responses, streaming, Conversations, uploads and image decoding |
-| Codex, Claude Code and Antigravity | Scripted protocol transcripts passed. Live account, model, effort and vendor integration are unverified |
+| Combined launcher | Passed offline tests with a simulated Codex controller, real in-memory TLS and headless Textual. Covered exact replies, timeout, credential and certificate failures, startup gating, authenticated requests, Q, Ctrl+C, hangup, a dashboard crash, cleanup and immediate restart. Windows interop and live sockets are blocked here. The Windows and live Codex checks remain outstanding. |
+| Interactive Codex CLI | Real Linux PTY input and cleanup passed with a local test process. A simulated controller exercised the real gateway, driver, hooks protocol, progress, session restoration, questions and images. The installed Codex 0.179.0 CLI was inspected. A live account, settings, hook delivery and isolated CLI execution remain unverified |
+| Deferred transports | App Server, Claude Code and Antigravity are excluded from live discovery. Their legacy transcript tests remain offline |
 | In-memory mutual TLS | Passed with real TLS handshakes and Uvicorn HTTP parsing. Missing certificates, unrelated keys, missing keys and spoofed certificate headers were rejected |
 | Package and file checks | Python wheel built. Ruff lint and formatting passed. Bash and Node syntax, service XML, plist and documentation links checked |
 | HTTPS socket smoke test | Blocked by local socket creation restrictions. An in-process transport bypasses the network path |
-| Official JavaScript SDK | Node syntax check only. A local SDK installation and network test are outstanding |
-| Linux isolation | Blocked by cgroup delegation. The environment also denied bubblewrap namespace setup. No isolated live worker was started |
+| Official JavaScript SDK | OpenAI JavaScript 7.79.0 passed over an in-process ASGI bridge with Node 22. The fixture image retry produced one byte-identical PNG artifact |
+| Linux isolation | Blocked by cgroup delegation. The isolation probe stopped with cgroup_unavailable. No isolated live worker was started |
 | Live images | Unverified. PNG fixture, protocol correlation and retry tests cover the offline path. Real artwork and live conversion require a permitted account and Pillow |
 | Native Windows, Linux and macOS | Workflow defined, runner results pending. Windows and macOS live isolation launchers remain outstanding |
-| Browser, VPN and Internet ingress | Pending. The neighboring chatbot was left unchanged |
+| Local browser enrollment | Passed in-memory checks for operator approval, competing and declined requests, signed status reads, origin and peer restrictions, expiry, replay, restart, scope changes and revocation. Node Web Crypto and emulated IndexedDB exercised the dashboard JavaScript against the API |
+| Dashboard | Textual exercised at 120 × 32 with eight rows. JavaScript exercised in a Node DOM with the in-process API for pairing, counts, paging, activity bands, stop confirmation and logout. Real browser rendering at 1366 × 768 and private VPN access still require verification |
+| External ingress | Both listeners started and stopped under the same simulated launcher. A real in-memory TLS handshake rejected a revoked certificate. Tests rejected unbound keys, forwarded identity, dashboard requests and pairing on the public listener. Public ingress and VPN routing remain untested |
+
+## Completion checks for 0.4.0
+
+The suite ran with the local Python environment. The wheel built and its entry modules and bundled configuration loaded in a temporary installation using the available dependencies. A temporary copy of pypdf 6.16.2 from the neighboring installation was checked against its package manifest. PDF text extraction and encrypted-document rejection passed, as did CSV, JSON, Office, malformed input, archive member and isolated-reader packaging tests. Package downloads, OS keyring integration and real tiktoken encoding data were unavailable here. The real sandbox probe returned `cgroup_unavailable`. No live model was qualified or published. No public ingress or browser was started.
+
+| Original acceptance check | Evidence and remaining verification |
+| --- | --- |
+| A01 SDK compatibility | [Python SDK tests](../tests/test_sdk.py) and prior JavaScript bridge coverage. Repeat both over sockets. |
+| A02 Windows to WSL | [Launcher tests](../tests/test_startup.py) include the guided review, optional capability failure and two-listener shutdown. Run PowerShell on the host. |
+| A03 Workspace isolation | [File tests](../tests/test_completion.py) exercise parser staging and integrity. Use the guided sandbox canaries under delegated cgroups. |
+| A04 Two devices | [CLI tests](../tests/test_cli_adapter.py) use a second key to approve proposed checks. The live workspace check below accepts a second profile. A physical second device remains untested. |
+| A05 Recovery | Stop and restart, reconstruction, stale checkpoint rejection and restored pending questions pass offline. Verify actual WSL and Windows restarts. |
+| A06 Authentication | Key checks and in-memory mutual TLS passed. Test the public edge with a separate device, invalid certificates and the deployed CRL. |
+| A07 Authorization | Owner isolation, revocation and restricted credentials passed in process. |
+| A08 Permissions | Digest validation, grouped answers and grant removal passed. Repeat with a real registered reference on WSL. |
+| A09 Interruption | Paused, interrupted and uncertain effects have offline coverage. Test supervisor loss during an actual file change. |
+| A10 Chatbot | [Optional compatibility test](../tests/test_chatbot_contract.py) loaded the neighboring application's registry, host policy and SSE decoder, read the tool schemas and exercised a synthetic document match and PNG. Full browser research, Python sandbox and live image results remain pending. Docker access was denied here. |
+| A11 Live Codex CLI | Guided evidence approval and disabled optional routes tested offline. A real account, progress, resume, vision, tool and image checks need the target host. Other live adapters and execution platforms are deferred. |
+| A12 Portability and backup | Pending question import, hash mismatches, approval removal and encrypted restore tested. Repeat on a fresh machine. |
 
 ## Reproduce on a clean host
 
@@ -31,18 +56,34 @@ python scripts/sdk-smoke.py
 
 On Windows use `./scripts/test.ps1 --junitxml=contracts.xml`. The TLS smoke script creates disposable local test material, runs a loopback fixture server, exercises both SDKs and cleans up. It needs socket access and Node 22+. The [native CI matrix](../.github/workflows/contracts.yml) records contract results separately for Windows, macOS and Linux. The [WSL acceptance script](../scripts/wsl-acceptance.ps1) uses a selected WSL 2 installation with dev dependencies and then runs Linux isolation probes.
 
+To exercise the single-screen browser layout on a socket-capable host, install `playwright`, run `python -m playwright install chromium`, then run `python scripts/sdk-smoke.py --dashboard`. The Linux CI job includes this check. It opens a disposable HTTPS fixture at 1366 × 768, verifies no page overflow, pages through nine sessions, starts and stops a worker, then signs out. On Linux it also checks console enrollment, read-only access after reloading the bookmark and a separate untrusted browser profile. For Windows-to-WSL verification, start the service and run `.\scripts\wsl-acceptance.ps1 -Dashboard` in a second PowerShell terminal. Verify that the local bookmark reopens after a restart and a private VPN browser still prompts for pairing.
+
+## Windows launcher acceptance
+
+On the qualified Windows host with the default WSL storage layout, trust the localhost certificate in Windows and start with no other server running. In PowerShell run `.\scripts\wsl-acceptance.ps1 -Launcher`. This calls `.\start.ps1 -NewWindow`, uses one real Codex request and waits for the dashboard's first render. The check verifies the browser page and locality endpoint from Windows. Follow its prompt to quit the terminal and confirm that the Linux port and database lock are released.
+
+Repeat with the window close button. Check that unrelated Codex terminals remain open, the temporary launch unit exits, an owned relay socket disappears and a fresh `.\start.ps1` succeeds. Check pairing from a private VPN device and confirm the trusted local bookmark stays read-only. The offline Windows workflow checks launcher argument handling separately without calling WSL.
+
 ## Live smoke test
 
-After independent qualification and enrollment, the [live test](../scripts/verify-live.py) checks the requested profile and rejects simulated responses. It uses the normal CLI credential settings, consumes provider capacity and retains a new conversation. For text it tests restart and context recall. For images it verifies the returned PNG and compares it with a downloaded artifact after worker shutdown.
+Use the [guided qualification steps](isolation.md#guided-live-checks) first. After independent qualification and enrollment, the [live test](../scripts/verify-live.py) checks the requested profile and rejects simulated responses. It uses the normal CLI credential settings, consumes provider capacity and retains a new conversation. For text it tests restart and context recall. For images it verifies the returned PNG and compares it with a downloaded artifact after worker shutdown.
 
 ```bash
 python scripts/verify-live.py --profile wsl2 --model harness-api-codex --live
 python scripts/verify-live.py --profile wsl2 --model harness-api-codex-image --live
 ```
 
+To test a real project, use distinct same-owner keys. Configure a second [named client profile](api.md#connection-profiles-and-bookmarks) with approval and file permissions. This check creates retained conversations, sends additional prompts, stops the first worker, displays the plan and waits for explicit review. Only approve appropriate read-only verification commands. It verifies the resulting file independently and compares its digest after portable import.
+
+```bash
+python scripts/verify-live.py --profile wsl2 --model harness-api-codex --live --workspace --second-profile reviewer
+```
+
+For the unmodified chatbot, merge [the registry example](../examples/chatbot/registry.env.example) into a private configuration, verify trusted HTTPS, select the Harness models and run a document-only research turn, a Python analysis and a square image request. Check the returned evidence, download and dimensions. Use the chatbot's own isolated browser test runner when available. Do not launch a host browser for automated testing.
+
 ## Release gates
 
 1. Produce a dedicated WSL 2 report with authenticated Windows client, native Linux PID and working directory, Bash and find output, canary denials, independent workspaces and an actual Codex session. Reconnect and answer from a second enrolled device. Review a versioned plan, execute a goal with independent checks, and download the result.
 2. Repeat with API restart, worker death, WSL shutdown and host reboot separately. Assert no eager dispatch, preserved waiting interactions, reuse before 30 minutes, cleanup after idle, recovery before input, and explicit reconciliation on uncertainty.
-3. For every adapter and OS, verify the pinned binary, personal login entitlement, supported capabilities, defaults, overrides and reversion. Confirm delivered settings and isolated credentials. Record unsupported controls and keep those routes unavailable. Repeat for live images and verify the decoded bytes against the stored artifact.
-4. Complete separate native Windows, Linux and macOS reports, including process cleanup and all [isolation probes](isolation.md). Test the unchanged chatbot with real document tools in the authorized browser test environment. Check backup recovery under the deployment identity. Do not declare portability complete until all four reports exist.
+3. For this release, verify the WSL 2 Codex CLI using the pinned binary, personal login entitlement, supported capabilities, defaults, overrides and reversion. Confirm delivered settings and isolated credentials. Record unsupported controls and keep those routes unavailable. Repeat for live images and verify the decoded bytes against the stored artifact.
+4. Validate the browser dashboard on the intended display, confirm enrollment on a second device, and check backup recovery under the deployment identity. New live platforms or providers require separate reports before registration.

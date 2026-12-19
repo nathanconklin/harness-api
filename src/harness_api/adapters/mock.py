@@ -49,6 +49,10 @@ class Mock:
     async def turn(self, c, r):
         self.registry.commands.append((r["id"], r["effective"].copy(), r["dispatch_id"]))
         text = r["prompt"]
+        if r["mode"] != "image" and not (
+            r.get("tools") and "tool_result" not in r and text.startswith("[tool]")
+        ):
+            yield {"type": "activity", "text": "Fixture started working."}
         if text.startswith("[hold]"):
             await self.registry.hold.wait()
         if text.startswith("[crash]"):

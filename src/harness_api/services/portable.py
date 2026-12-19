@@ -1,0 +1,183 @@
+"""Portable history never conveys credentials, active sessions, grants or execution authority."""
+
+import json
+
+from ..common import digest, fields, require, uid
+from .planning import plan_digest, proposal, questions
+
+RUN = {
+    "id",
+    "created_at",
+    "mode",
+    "status",
+    "objective",
+    "criteria",
+    "tasks",
+    "steps",
+    "artifacts",
+    "plan_revision",
+    "blocker",
+    "elapsed",
+    "attempt",
+    "image_metadata",
+}
+PLAN = {"revision", "text", "checks", "tasks", "criteria"}
+QUESTION = {"kind", "questions", "run_id", "justification", "operation", "name"}
+EVENT = {"seq", "ts", "rid", "kind"}
+
+
+def select(record, keys):
+    return {k: record[k] for k in keys if k in record}
+
+
+def snapshot(db, c):
+    cid = c["id"]
+    result = select(c, {"model", "metadata", "history"})
+    result.update(
+        format=2,
+        plans=[select(p, PLAN) for p in c["plans"]],
+        files={
+            r["path"]: {"sha256": r["sha"], "id": r["id"], "purpose": r["purpose"]}
+            for r in db.sql("SELECT * FROM files WHERE cid=?", cid)
+        },
+        runs=[
+            select(json.loads(row[0]), RUN)
+            for row in db.sql("SELECT data FROM runs WHERE cid=? ORDER BY rowid", cid)
+        ],
+        events=[
+            select(dict(row), EVENT)
+            for row in db.sql("SELECT seq,ts,rid,kind FROM events WHERE cid=? ORDER BY seq", cid)
+        ],
+        pending=[
+            select(json.loads(row[0]), QUESTION)
+            for row in db.sql("SELECT data FROM interactions WHERE cid=? AND status='pending'", cid)
+        ],
+    )
+    if prior := c.get("imported"):
+        for key in ("runs", "events", "pending"):
+            result[key] = prior[key] + result[key]
+    return result
+
+
+def validate(manifest, content, limits):
+    fields(
+        manifest, {"format", "history", "plans", "model", "metadata", "runs", "events", "pending", "files"}
+    )
+    require(
+        type(manifest.get("format")) is int
+        and manifest.get("format") in (1, 2)
+        and all(n.startswith("workspace/") for n in content)
+    )
+    if manifest["format"] == 1:
+        require(not set(manifest) & {"runs", "events", "pending", "files"})
+        return
+    files = manifest.get("files")
+    require(isinstance(files, dict) and files.keys() == {n[10:] for n in content})
+    for path, record in files.items():
+        fields(record, {"id", "sha256", "purpose"})
+        require(
+            isinstance(record.get("id"), str)
+            and record.get("sha256") == digest(content["workspace/" + path]),
+            409,
+            "file_changed",
+            "Archive member failed verification.",
+        )
+    require(len({r["id"] for r in files.values()}) == len(files))
+    for name, keys in (("runs", RUN), ("events", EVENT), ("pending", QUESTION), ("plans", PLAN)):
+        rows = manifest.get(name)
+        require(isinstance(rows, list) and len(rows) <= limits.max_entries)
+        for row in rows:
+            fields(row, keys)
+    for run in manifest["runs"]:
+        require(
+            isinstance(run.get("id"), str)
+            and isinstance(run.get("artifacts", []), list)
+            and all(isinstance(x, str) for x in run.get("artifacts", []))
+        )
+    for event in manifest["events"]:
+        require(isinstance(event.get("rid", ""), (str, type(None))))
+    pending_runs = set()
+    for pending in manifest["pending"]:
+        require(isinstance(pending.get("run_id"), str) and pending["run_id"] not in pending_runs)
+        pending_runs.add(pending["run_id"])
+        if pending.get("kind") == "question":
+            questions(pending.get("questions"))
+
+
+def restore_progress(svc, who, c, manifest, written):
+    for plan in manifest.get("plans", []):
+        require(isinstance(plan, dict) and isinstance(plan.get("text"), str))
+        details = select(plan, {"criteria", "tasks", "checks"})
+        if details:
+            proposal(details)
+        item = dict(
+            id=uid("plan"),
+            revision=len(c["plans"]) + 1,
+            text=plan["text"],
+            approved=False,
+            workspace_version=c["workspace_version"],
+            **details,
+        )
+        item["digest"] = plan_digest(item)
+        c["plans"].append(item)
+    if manifest["format"] == 1:
+        return
+    files = {manifest["files"][r["path"]]["id"]: r["id"] for r in written}
+    runs = {r["id"]: uid("run") for r in manifest["runs"]}
+    require(len(runs) == len(manifest["runs"]))
+    for record in manifest["runs"]:
+        record["id"] = runs[record["id"]]
+        record["artifacts"] = [files[x] for x in record.get("artifacts", []) if x in files]
+    for event in manifest["events"]:
+        event["rid"] = runs.get(event.get("rid"))
+    progress = c["imported"] = dict(runs=manifest["runs"], events=manifest["events"], pending=[])
+    for pending in manifest["pending"]:
+        rid = pending["run_id"] = runs.get(pending["run_id"])
+        require(rid)
+        record = next(x for x in progress["runs"] if x["id"] == rid)
+        # Only a fresh, authorized answer can dispatch a reconstructed question.
+        if (
+            pending.get("kind") == "question"
+            and record.get("mode") in ("plan", "normal")
+            and svc.router.allowed(who, c["model"])
+            and not svc.db.pending(c["id"])
+        ):
+            settings = svc.router.settings(who, {"model": c["model"]}, "responses")
+            iid = uid("question")
+            run = dict(
+                id=rid,
+                conversation_id=c["id"],
+                kid=who.kid,
+                created_at=svc.db.clock.now(),
+                mode=record["mode"],
+                status="awaiting_input",
+                interaction_id=iid,
+                endpoint="responses",
+                prompt="Continue the imported conversation.",
+                admitted=True,
+                tools=[],
+                steps=[],
+                elapsed=0,
+                attempt=1,
+                instructions="",
+                artifacts=[],
+                **settings,
+            )
+            svc.db.put_run(run)
+            svc.db.put_interaction(
+                dict(
+                    id=iid,
+                    conversation_id=c["id"],
+                    status="pending",
+                    revision=1,
+                    blocking=True,
+                    workspace_version=c["workspace_version"],
+                    kind="question",
+                    run_id=rid,
+                    questions=pending["questions"],
+                )
+            )
+            svc.db.event(c["id"], rid, "question.created", {"interaction_id": iid, "blocking": True})
+            progress["runs"].remove(record)
+        else:
+            progress["pending"].append(pending)

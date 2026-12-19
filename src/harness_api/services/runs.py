@@ -3,10 +3,13 @@ import json
 import re
 
 from ..common import Fault, digest, encode, parse, require, uid
-from ..security import SENSITIVE, check_content
+from ..security import check_content
+from .contracts import limit_text, tokenizer, validate_result
 from .files import Files, validate_image
+from .planning import approve_plan, make_plan, plan_digest, policy_digest
 from .references import describe
 from .sessions import Sessions
+from .vision import prepare_images
 from .workspace import inspect_recovery, reconcile
 
 
@@ -17,6 +20,8 @@ def public_run(r):
         if k
         not in {
             "kid",
+            "approved_by",
+            "permission_policy",
             "dispatch_id",
             "tool_result",
             "input",
@@ -30,11 +35,14 @@ def public_run(r):
             "granted_operations",
             "authorized_operation",
             "dependency_lock",
+            "context_files",
+            "pending_context",
+            "input_images",
         }
     }
 
 
-def output(r, text, tool=None):
+def output(r, text, tool=None, activity=""):
     fields = dict(id=r["output_id"], model=r["model"])
     if r["endpoint"] == "responses":
         items = [
@@ -62,19 +70,25 @@ def output(r, text, tool=None):
             **fields,
             object="response",
             created_at=int(r["created_at"]),
-            status="incomplete" if r["status"] == "paused" else "completed",
+            status="incomplete"
+            if r["status"] == "paused" or r.get("finish_reason") == "length"
+            else "completed",
             output=items,
             parallel_tool_calls=False,
             tool_choice="auto",
             tools=[dict(type="function", **t["function"]) for t in r.get("tools", [])],
             metadata={},
             error=None,
-            incomplete_details=None,
+            incomplete_details={"reason": "max_output_tokens"}
+            if r.get("finish_reason") == "length"
+            else None,
             instructions=None,
             conversation={"id": r["conversation_id"]},
             usage=r.get("usage"),
         )
     message = dict(role="assistant", content=text or None)
+    if activity:
+        message["reasoning_content"] = activity
     if tool:
         message["tool_calls"] = [tool]
     result = dict(
@@ -106,6 +120,7 @@ class Runs:
         self.cfg = db.settings
         self.sessions = Sessions(db, router)
         self.files = Files(db)
+        self.parsers = asyncio.Semaphore(db.settings.limits.concurrent)
         self.tasks = {}
         self.key_slots = {}
         self.controls = {}
@@ -127,6 +142,8 @@ class Runs:
                 c = json.loads(row[0])
                 if c.pop("active_generation", None) is not None:
                     c["shutdown"] = "process_exit"
+                    c["session_stopped"] = self.db.clock.now()
+                    self.db.event(c["id"], None, "session.stopped", {"reason": "process_exit"})
                 if not self.db.workspace(c["id"]).is_dir():
                     c["recovery"] = "blocked"
                 self.db.save(c, False)
@@ -154,7 +171,7 @@ class Runs:
 
         task.add_done_callback(done)
 
-    def admit(self, who, body, endpoint, cid, key, header, history, prompt, refs, version):
+    def admit(self, who, body, endpoint, cid, key, header, history, prompt, refs, version, prepared=None):
         who.need("runs:execute", "conversations:write")
         bound = self.db.conv(cid, who.owner) if cid else None
         settings = self.router.settings(who, body, endpoint, bound and bound["model"], header)
@@ -172,6 +189,21 @@ class Runs:
             mode = match[1]
             prompt = prompt[match.end() :]
         mode = "image" if endpoint == "images" else mode or "normal"
+        if (
+            mode == "goal"
+            and not (bound and bound["plans"])
+            and not self.cfg.goal_checks
+            and not self.router.registry.simulation
+            and not body.get("plan_id")
+            and not prompt.startswith("plan_")
+        ):
+            require(
+                who.policy.max_goal_seconds > 0 and prompt.strip(),
+                403,
+                "forbidden",
+                "Goals disabled or missing an objective.",
+            )
+            mode = "plan"
         if mode == "plan":
             require(
                 not body.get("tools"),
@@ -182,9 +214,32 @@ class Runs:
         if mode == "goal":
             require(who.policy.max_goal_seconds > 0, 403, "forbidden", "Goals disabled.")
 
+        require(
+            body.get("_schema") is None or mode == "normal",
+            400,
+            "structured_mode",
+            "Use structured output in normal mode.",
+        )
+        if body.get("_images"):
+            require(
+                "image_input" in self.router.registry.features(settings["model"]),
+                400,
+                "vision_unavailable",
+                "Qualify image input for this model.",
+            )
+        model_name = settings["effective"]["underlying_model"]
+        encoding = (
+            "fixture"
+            if self.router.registry.simulation
+            else self.router.registry.reports[settings["model"]].get("tokenizers", {}).get(model_name)
+        )
+        if body.get("max_tokens") and not self.router.registry.simulation:
+            tokenizer(encoding)
+
         def create():
             c = bound
             if c:
+                self.db.verify_checkpoint(cid)
                 require(c["recovery"] != "blocked", 409, "recovery_blocked", "Check recovery status.")
                 require(version in (None, c["rev"]), 409, "revision_conflict", "Reload conversation.")
                 pending = self.db.pending(cid)
@@ -192,7 +247,7 @@ class Runs:
                     len(pending) < self.cfg.limits.queue, 429, "queue_full", "Conversation queue is full."
                 )
                 require(
-                    not refs or not pending,
+                    not (refs or body.get("_images")) or not pending,
                     409,
                     "workspace_busy",
                     "Finish pending work before attaching files.",
@@ -239,6 +294,7 @@ class Runs:
                     (explicit or p["approved"])
                     and p["workspace_version"] == c["workspace_version"]
                     and not refs
+                    and not body.get("_images")
                     and not pending,
                     409,
                     "approval_required",
@@ -246,8 +302,7 @@ class Runs:
                 )
                 if explicit:
                     who.need("plans:approve")
-                    p["approved"] = True
-                    p["approved_by"] = who.kid
+                    approve_plan(p, who.kid, self.db.clock)
                     self.db.event(
                         cid, None, "plan.approved", {"plan_id": p["id"], "revision": p["revision"]}
                     )
@@ -258,8 +313,27 @@ class Runs:
                         "stale_plan",
                         "Use the latest plan revision.",
                     )
+                    require(
+                        p.get("approved_by") and p.get("digest"),
+                        409,
+                        "approval_required",
+                        "Review this plan under the current version.",
+                    )
                     self.auth.current(p["approved_by"]).need("plans:approve")
-            staged = self.files.prepare(who, refs)
+            staged = self.files.prepare(who, refs, prepared)
+            input_images = prepare_images(self.files, who, body.get("_images"))
+            require(
+                not staged.keys() & input_images.keys(),
+                409,
+                "collision",
+                "Image filename conflicts with another attachment.",
+            )
+            for name, png in input_images.items():
+                previous = self.db.sql("SELECT * FROM files WHERE cid=? AND path=?", cid, name).fetchone()
+                if previous:
+                    require(previous["sha"] == digest(png), 409, "image_changed", "Image path has changed.")
+                else:
+                    staged[name] = png
             if not c:
                 c = self.db.new(who.owner, settings["model"])
                 for msg in history:
@@ -282,6 +356,11 @@ class Runs:
                 tools=body.get("tools", []),
                 size=body.get("size", "auto"),
                 max_tokens=body.get("max_tokens"),
+                tokenizer=encoding,
+                include_usage=body.get("stream_options", {}).get("include_usage", False),
+                response_schema=body.get("_schema"),
+                input_images=list(input_images),
+                image_hashes={k: digest(v) for k, v in input_images.items()},
                 steps=[],
                 attempt=0,
                 elapsed=0,
@@ -291,7 +370,16 @@ class Runs:
                 r["plan_id"] = c["plans"][-1]["id"]
                 r["plan_revision"] = c["plans"][-1]["revision"]
             if mode == "goal":
-                r["criteria"] = c["plans"][-1]["text"] if c["plans"] else prompt
+                plan = c["plans"][-1] if c["plans"] else {}
+                r["criteria"] = plan.get("criteria", [plan.get("text", prompt)])
+                r["objective"] = plan.get("text", prompt)
+                if plan:
+                    r["prompt"] = r["objective"]
+                r["tasks"] = [dict(text=t, status="pending") for t in plan.get("tasks", [prompt])]
+                r["checks"] = plan.get("checks", self.cfg.goal_checks)
+                r["plan_digest"] = plan.get("digest")
+                r["approved_by"] = plan.get("approved_by")
+                r["step_budget"] = self.cfg.limits.max_steps
             return self.enqueue(c, r)
 
         with self.db.tx():
@@ -331,13 +419,38 @@ class Runs:
                 who = self.auth.current(r["kid"])
                 self.router.revalidate(who, r)
                 reconcile(self.db, cid)
+                if r.get("approved_by"):
+                    self.auth.current(r["approved_by"]).need("plans:approve")
+                    plan = self.db.conv(cid)["plans"][-1]
+                    require(
+                        plan["approved"]
+                        and plan_digest(plan) == plan["digest"] == r["plan_digest"]
+                        and plan["approved_by"] == r["approved_by"]
+                        and plan["revision"] == r["plan_revision"]
+                        and (
+                            r.get("admitted")
+                            or plan["workspace_version"] == self.db.conv(cid)["workspace_version"]
+                        ),
+                        409,
+                        "stale_plan",
+                        "Approve the current plan before starting.",
+                    )
                 lease = await self.sessions.ensure(cid, r)
                 if self.db.run(rid)["status"] != "queued":
                     return
                 self.auth.current(r["kid"])
+                if r.get("authorized_operation"):
+                    require(
+                        r.get("permission_policy") == policy_digest(who, self.cfg),
+                        409,
+                        "stale_permission",
+                        "Reauthorize under current policy.",
+                    )
                 c = self.db.conv(cid)
                 r["granted_operations"] = []
                 for grant in c["grants"]:
+                    if grant.get("policy") != policy_digest(who, self.cfg):
+                        continue
                     if grant["workspace_version"] != c["workspace_version"] or grant["kid"] != who.kid:
                         continue
                     if grant["decision"] == "allow_conversation" or (
@@ -359,6 +472,13 @@ class Runs:
                         lock = parse(self.files.read(row))
                         require(isinstance(lock, dict), param="harness-dependencies.json")
                         r["dependency_lock"] = lock
+                if lease.driver.native_id and c.get("recovery") == "reconstructed":
+                    r["context_files"] = [
+                        dict(row)
+                        for row in self.db.sql(
+                            "SELECT path,sha,bytes FROM files WHERE cid=? ORDER BY path LIMIT 200", cid
+                        )
+                    ]
                 lease.state = "busy"
                 started = self.db.clock.mono()
                 budget = getattr(self.cfg.limits, r["mode"])
@@ -391,7 +511,13 @@ class Runs:
         except TimeoutError:
             self.fail(r, Fault(504, "timeout", "Execution exceeded its deadline."), "interrupted")
         except Fault as error:
-            self.fail(r, error, "interrupted" if r.get("dispatch_id") and error.status >= 500 else "failed")
+            if r["mode"] == "goal" and error.code in {"step_limit", "tool_limit", "budget_exhausted"}:
+                r["blocker"] = error.message
+                self.fail(r, error, "paused")
+            else:
+                self.fail(
+                    r, error, "interrupted" if r.get("dispatch_id") and error.status >= 500 else "failed"
+                )
         except Exception:
             self.fail(
                 r,
@@ -428,7 +554,14 @@ class Runs:
         cid = c["id"]
         rid = r["id"]
         text = ""
-        buffered = ""
+        activity = []
+
+        def publish(message):
+            check_content(message)
+            part = ("\n" if activity else "") + message
+            activity.append(part)
+            self.db.event(cid, rid, "activity.delta", {"output_id": r["output_id"], "text": part})
+
         image = None
         pending = None
         tool = None
@@ -439,16 +572,14 @@ class Runs:
             if kind == "text" and r["mode"] != "image":
                 text += event["text"]
                 require(len(text) <= 4_000_000, 502, "oversize", "Adapter output too long.")
-                # Hold a suffix across packets to screen split credential signatures.
-                buffered += event["text"]
-                if SENSITIVE.search(buffered):
-                    raise Fault(502, "secret_detected", "Sensitive output blocked.")
-                if len(buffered) > 128:
-                    if not r.get("max_tokens"):
-                        self.db.event(
-                            cid, rid, "text.delta", {"text": buffered[:-128], "output_id": r["output_id"]}
-                        )
-                    buffered = buffered[-128:]
+            elif kind == "activity" and r["mode"] != "image":
+                require(
+                    len(activity) < 500 and len(event["text"]) <= 2048,
+                    502,
+                    "activity_limit",
+                    "Too many activity updates.",
+                )
+                publish(event["text"])
             elif kind == "image":
                 require(image is None and r["mode"] == "image", 502, "image_count", "Unexpected image.")
                 image = validate_image(
@@ -472,7 +603,18 @@ class Runs:
                 check_content(event)
                 pending = event
                 break
+            elif kind == "proposal" and r["mode"] == "plan":
+                r["proposal"] = event["value"]
+                self.db.put_run(r)
             elif kind in ("progress", "task", "tool"):
+                if kind == "progress" and "index" in event:
+                    index = event["index"]
+                    require(
+                        type(index) is int
+                        and 1 <= index <= len(r.get("tasks", []))
+                        and event.get("status") in ("working", "done", "blocked")
+                    )
+                    r["tasks"][index - 1]["status"] = event["status"]
                 check_content(event)
                 if kind == "tool":
                     r["tool_calls"] = r.get("tool_calls", 0) + 1
@@ -501,8 +643,6 @@ class Runs:
         if c.get("native") and lease.driver.native_id:
             c["native"]["id"] = lease.driver.native_id
         with self.db.tx():
-            if buffered and not r.get("max_tokens"):
-                self.db.event(cid, rid, "text.delta", {"text": buffered, "output_id": r["output_id"]})
             if r["mode"] == "image":
                 require(image, 502, "missing_image", "No completed image result.")
                 data, meta = image
@@ -527,8 +667,15 @@ class Runs:
                     **pending,
                 )
                 if kind == "permission":
+                    interaction["policy"] = policy_digest(self.auth.current(r["kid"]), self.cfg)
                     interaction["operation_digest"] = digest(
-                        [c["owner"], rid, pending["operation"], c["workspace_version"]]
+                        [
+                            c["owner"],
+                            rid,
+                            pending["operation"],
+                            c["workspace_version"],
+                            interaction["policy"],
+                        ]
                     )
                     interaction["decisions"] = [
                         "allow_once",
@@ -547,6 +694,19 @@ class Runs:
                         "invalid_tool",
                         "Unrecognized client tool.",
                     )
+                    from jsonschema import Draft202012Validator
+
+                    schema = next(
+                        x["function"]["parameters"]
+                        for x in r["tools"]
+                        if x["function"]["name"] == pending["name"]
+                    )
+                    require(
+                        Draft202012Validator(schema).is_valid(pending["arguments"]),
+                        502,
+                        "invalid_tool",
+                        "Invalid client tool arguments.",
+                    )
                     tool = dict(
                         id=iid,
                         type="function",
@@ -559,19 +719,26 @@ class Runs:
                 self.transition(r, "awaiting_permission" if kind == "permission" else "awaiting_input")
             elif r["mode"] == "plan":
                 require(text.strip(), 502, "empty_plan", "Plan was empty.")
-                plan = dict(
-                    id=c["plans"][-1]["id"] if c["plans"] else uid("plan"),
-                    revision=len(c["plans"]) + 1,
-                    text=text,
-                    digest=digest(text),
-                    approved=False,
-                    workspace_version=c["workspace_version"],
-                )
+                plan = make_plan(c, r, text, self.cfg.goal_checks)
+                if r.get("proposal"):
+                    text += "\n\nProposed tasks and acceptance criteria\n" + encode(
+                        {"tasks": plan["tasks"], "criteria": plan["criteria"]}
+                    )
+                if plan["checks"]:
+                    text += "\n\nVerification commands included in this approval (argv)\n" + encode(
+                        plan["checks"]
+                    )
+                elif not self.router.registry.simulation:
+                    text += "\n\nNo independent checks are available. A goal will pause until the plan includes checks."
                 c["plans"].append(plan)
                 text += f"\n\nTo authorize implementation, submit /goal {plan['id']}@{plan['revision']}"
                 self.db.event(cid, rid, "plan.created", plan)
             if not pending and r["mode"] == "goal" and not verified:
-                r["blocker"] = "Goal requires independent verification."
+                r["blocker"] = (
+                    "Verification did not pass. Review the recorded attempts."
+                    if r.get("steps")
+                    else "Goal requires independent verification."
+                )
                 text += "\n\nPaused. " + r["blocker"]
             require(
                 text.strip() or tool or r["mode"] == "image",
@@ -580,14 +747,30 @@ class Runs:
                 "Adapter produced no visible result.",
             )
             if r.get("max_tokens"):
-                # Conservative upper bound for byte-level BPE. Never truncate a tool call.
-                raw = text.encode()
-                if len(raw) > r["max_tokens"]:
-                    text = raw[: r["max_tokens"]].decode(errors="ignore")
+                budget = r["max_tokens"]
+                if tool:
+                    call = tool["function"]["name"] + tool["function"]["arguments"]
+                    _, overflow = limit_text(call, budget, r["tokenizer"])
+                    require(
+                        not overflow,
+                        422,
+                        "tool_output_limit",
+                        "The output limit cannot contain a complete tool call.",
+                    )
+                    budget -= (
+                        len(tokenizer(r["tokenizer"]).encode_ordinary(call))
+                        if r["tokenizer"] != "fixture"
+                        else len(call.split())
+                    )
+                text, truncated = limit_text(text, budget, r["tokenizer"]) if budget else ("", bool(text))
+                if truncated:
                     r["finish_reason"] = "length"
-                if text:
-                    self.db.event(cid, rid, "text.delta", {"text": text, "output_id": r["output_id"]})
+            if r.get("response_schema") is not None and not pending and not r.get("finish_reason"):
+                validate_result(r["response_schema"], text)
             if text:
+                # One confirmed answer, first in the activity stream, then as ordinary content.
+                publish(text)
+                self.db.event(cid, rid, "text.delta", {"text": text, "output_id": r["output_id"]})
                 append(c, "assistant", text)
             if r.get("artifacts"):
                 c["workspace_version"] += 1
@@ -596,10 +779,13 @@ class Runs:
                 if r["mode"] == "goal" and not verified:
                     self.transition(r, "paused")
                 else:
+                    if verified:
+                        for task in r.get("tasks", []):
+                            task["status"] = "verified"
                     self.transition(r, "completed")
             self.db.sql("UPDATE dispatch SET state='settled' WHERE id=?", r["dispatch_id"])
             result = (
-                output(r, text, tool)
+                output(r, text, tool, "".join(activity))
                 if r["mode"] != "image"
                 else dict(file_id=r["artifacts"][0], created=int(self.db.clock.now()))
             )
@@ -623,6 +809,7 @@ class Runs:
             r = self.db.run(i["run_id"], who.owner)
             c = self.db.conv(i["conversation_id"], who.owner)
             self.router.revalidate(who, r)
+            self.db.verify_checkpoint(c["id"])
             require(
                 i["status"] == "pending"
                 and r.get("interaction_id") == iid
@@ -644,6 +831,13 @@ class Runs:
                     "operation_changed",
                     "Check the operation digest.",
                 )
+                if decision.startswith("allow"):
+                    require(
+                        i.get("policy") == policy_digest(who, self.cfg),
+                        409,
+                        "policy_changed",
+                        "Reconfirm under the current policy.",
+                    )
                 r["decision"] = decision
                 if decision.startswith("allow") and i["operation"]["type"] == "read_reference":
                     require(
@@ -653,10 +847,12 @@ class Runs:
                         "Reference changed. Reconfirm the operation.",
                     )
                     r["authorized_operation"] = i["operation"]
+                    r["permission_policy"] = i["policy"]
                 if decision in ("allow_run", "allow_conversation"):
                     c["grants"].append(
                         dict(
                             kid=who.kid,
+                            policy=i["policy"],
                             decision=decision,
                             operation=i["operation"],
                             run_id=r["id"],
@@ -667,6 +863,8 @@ class Runs:
             elif kind == "client_tool":
                 require(isinstance(data.get("result"), str))
                 r["tool_result"] = data["result"]
+                if data.get("finish_tools"):
+                    r["tools"] = []
             else:
                 answers = data.get("answers")
                 require(
@@ -680,11 +878,15 @@ class Runs:
                         isinstance(values, list)
                         and values
                         and all(isinstance(v, str) and v.strip() for v in values)
+                        and len(set(values)) == len(values)
                     )
                     if q.get("options") and not q.get("allow_free_text"):
                         require(set(values) <= {v["id"] for v in q["options"]}, param="answers")
                 r["answer"] = answers
                 append(c, "user", encode(data))
+            r["pending_context"] = {
+                k: i[k] for k in ("kind", "operation", "name", "arguments", "questions") if k in i
+            }
             i.update(status="resolved", response=data, revision=i["revision"] + 1)
             self.db.put_interaction(i)
             self.db.event(c["id"], r["id"], kind + ".resolved", {"interaction_id": iid})
@@ -709,6 +911,7 @@ class Runs:
         who.need("runs:control")
         r = self.db.run(rid, who.owner)
         cid = r["conversation_id"]
+        require(r["model"] in who.policy.allowed_routes, 403, "forbidden", "Route unavailable.")
         require(action in ("cancel", "pause", "resume"))
         if action == "resume":
             who.need("runs:execute")
@@ -722,6 +925,7 @@ class Runs:
                 "Reconcile side effects before explicit resume.",
             )
             self.router.revalidate(who, r)
+            self.db.verify_checkpoint(cid)
             require(
                 not r.get("uncertain") or r["mode"] != "image",
                 409,
@@ -735,6 +939,13 @@ class Runs:
                 "Wait for the session transition.",
             )
             review = inspect_recovery(self.db, r)
+            if workspace_digest is not None:
+                require(
+                    workspace_digest == review["workspace_digest"],
+                    409,
+                    "workspace_changed",
+                    "Workspace changed since review. Review again.",
+                )
             if review["changes"]:
                 who.need("files:read", "files:write")
                 require(

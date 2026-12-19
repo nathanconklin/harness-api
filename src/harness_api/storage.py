@@ -14,6 +14,9 @@ CREATE TABLE IF NOT EXISTS instance(name TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS keys(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES owners(id), label TEXT,
     policy TEXT, verifier BLOB, created REAL, expires REAL, revoked REAL, certificate TEXT);
+CREATE TABLE IF NOT EXISTS dashboard_browsers(
+    id TEXT PRIMARY KEY, kid TEXT NOT NULL REFERENCES keys(id), public_key BLOB NOT NULL UNIQUE,
+    created REAL NOT NULL, revoked REAL);
 CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,owner TEXT REFERENCES owners(id),
     rev INTEGER,modified REAL,data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ownership ON conversations(owner,modified);
@@ -26,13 +29,17 @@ CREATE TABLE IF NOT EXISTS outputs(id TEXT PRIMARY KEY,cid TEXT REFERENCES conve
     rid TEXT,data TEXT);
 CREATE TABLE IF NOT EXISTS events(cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,seq INTEGER,
     rid TEXT,ts REAL,kind TEXT,data TEXT,PRIMARY KEY(cid,seq));
+CREATE INDEX IF NOT EXISTS lifecycle ON events(cid,ts,kind);
+CREATE TABLE IF NOT EXISTS standalone(id TEXT PRIMARY KEY, started REAL, stopped REAL);
 CREATE TABLE IF NOT EXISTS dispatch(id TEXT PRIMARY KEY,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,
     rid TEXT,state TEXT,ts REAL);
 CREATE TABLE IF NOT EXISTS ledger(owner TEXT,key TEXT,fingerprint TEXT,result TEXT,PRIMARY KEY(owner,key));
 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,owner TEXT,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,
     path TEXT,sha TEXT,bytes INTEGER,created REAL,revision INTEGER,purpose TEXT, UNIQUE(cid,path));
 CREATE TABLE IF NOT EXISTS audit(ts REAL, key_id TEXT, action TEXT, resource TEXT, outcome TEXT);
-PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS checkpoints(
+    cid TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE, revision INTEGER, sha TEXT);
+PRAGMA user_version=2;
 """
 
 
@@ -95,7 +102,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.sql("PRAGMA foreign_keys=ON")
         self.sql("PRAGMA synchronous=EXTRA")
-        if self.sql("PRAGMA user_version").fetchone()[0] > 1:
+        if self.sql("PRAGMA user_version").fetchone()[0] > 2:
             raise ValueError("Database is newer than this service")
         self.db.executescript(SCHEMA)
 
@@ -280,6 +287,35 @@ class Store:
     def workspace(self, cid):
         return self.root / "conversations" / cid / "workspace"
 
+    def verify_checkpoint(self, cid):
+        """SQLite is authoritative. A checkpoint may predate a later committed edit."""
+        c = self.conv(cid)
+        entry = self.sql("SELECT * FROM checkpoints WHERE cid=?", cid).fetchone()
+        path = self.workspace(cid).parent / "state" / "checkpoint.json"
+        if not entry and not path.exists():
+            return  # New or pre-v2 conversation.
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+                raise ValueError
+            raw = path.read_bytes()
+            record = json.loads(raw)
+            valid = (
+                not path.is_symlink()
+                and (not entry or (entry["sha"] == digest(raw) and entry["revision"] == record["revision"]))
+                and 0 <= record["revision"] <= c["rev"]
+                and record["generation"] <= c["generation"]
+                and record["workspace"] <= c["workspace_version"]
+                and (record["revision"] < c["rev"] or record["history_hash"] == digest(c["history"]))
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            valid = False
+        require(
+            valid,
+            409,
+            "checkpoint_invalid",
+            "Restore or reconcile the conversation checkpoint before dispatch.",
+        )
+
     def checkpoint(self, cid):
         c = self.conv(cid)
         record = {
@@ -290,7 +326,9 @@ class Store:
             "generation": c["generation"],
         }
         try:
-            atomic(self.workspace(cid).parent / "state" / "checkpoint.json", encode(record).encode())
+            raw = encode(record).encode()
+            atomic(self.workspace(cid).parent / "state" / "checkpoint.json", raw)
+            self.sql("INSERT OR REPLACE INTO checkpoints VALUES(?,?,?)", cid, c["rev"], digest(raw))
         except OSError as e:
             c["recovery"] = "blocked"
             self.save(c)

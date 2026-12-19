@@ -35,12 +35,14 @@ class Process:
         env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
         if os.name == "posix":
             env.update(PATH="/usr/bin:/bin", LANG="C.UTF-8")
+        args = [isolation.launcher[profile], "--policy", encode(policy), "--", *argv]
+        if profile == "wsl2":
+            from .linux import Group
+
+            self.job = Group(isolation)
+            args = self.job.wrap(args)
         self.process = await asyncio.create_subprocess_exec(
-            isolation.launcher[profile],
-            "--policy",
-            encode(policy),
-            "--",
-            *argv,
+            *args,
             cwd=cfg.runtime_root,
             env=env,
             stdin=asyncio.subprocess.PIPE,
@@ -85,6 +87,9 @@ class Process:
     async def shutdown(self, grace):
         proc = self.process
         if proc is None:
+            if self.job:
+                self.job.close()
+                self.job = None
             return
         if proc.stdin:
             proc.stdin.close()
@@ -100,3 +105,4 @@ class Process:
         finally:
             if self.job:
                 self.job.close()
+                self.job = None

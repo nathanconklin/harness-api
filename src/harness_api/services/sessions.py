@@ -9,7 +9,7 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 
-from ..common import digest, require, uid, utc
+from ..common import Fault, digest, require, uid, utc
 
 
 @dataclass
@@ -126,6 +126,8 @@ class Sessions:
                 r["mode"],
                 r.get("tools", []),
                 r.get("instructions", ""),
+                r.get("response_schema"),
+                r.get("input_images", []),
                 harness.credential_ref,
                 harness.qualified_version,
                 self.router.registry.reports[r["model"]],
@@ -137,6 +139,7 @@ class Sessions:
             return await self.start_locked(cid, r)
 
     async def start_locked(self, cid, r):
+        self.db.verify_checkpoint(cid)
         signature = self.signature(r)
         current = self.live.get(cid)
         if current and (
@@ -166,11 +169,13 @@ class Sessions:
             "session_capacity",
             "Stop an idle session or wait for expiry.",
         )
+        driver = self.router.registry.driver(r["model"], self.db.workspace(cid))
         c["generation"] += 1
         c["active_generation"] = c["generation"]
+        c["session_started"] = self.clock.now()
+        c.pop("session_stopped", None)
         c["model"] = r["model"]
         self.db.save(c, False)
-        driver = self.router.registry.driver(r["model"], self.db.workspace(cid))
         lease = Lease(c["generation"], uid("sess"), r["model"], self.clock.now(), signature, driver)
         self.live[cid] = lease
         self.db.event(cid, r.get("id"), "session.starting")
@@ -202,12 +207,19 @@ class Sessions:
         self.disarm(cid)
         self.db.event(cid, None, "session.stopping", {"reason": reason})
         try:
-            self.db.checkpoint(cid)
+            try:
+                self.db.verify_checkpoint(cid)
+            except Fault:
+                # Preserve the damaged evidence for recovery, including on shutdown.
+                self.db.audit(None, "checkpoint.invalid", cid, "blocked")
+            else:
+                self.db.checkpoint(cid)
         finally:
             await lease.driver.close()
             c = self.db.conv(cid)
             c.pop("active_generation", None)
             c["shutdown"] = reason
+            c["session_stopped"] = self.clock.now()
             self.db.save(c, False)
             self.live.pop(cid, None)
             self.expiring.discard(cid)
@@ -250,6 +262,10 @@ class Sessions:
                     "Cancel active and queued runs first.",
                 )
                 if action != "stop":
+                    from .workspace import reconcile
+
+                    self.db.verify_checkpoint(cid)
+                    reconcile(self.db, cid)
                     who.need("runs:execute")
                     if pending:
                         r = pending[0]

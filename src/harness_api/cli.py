@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from .backup import backup
 from .common import Clock, Fault, found, require, uid
 from .config import home, load_config
 from .security import Auth, init_secret
+from .services.local_dashboard import Enrollment, local_origin
 from .storage import Store
 
 
@@ -20,8 +22,25 @@ def parser():
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
     sub.add_parser("doctor")
+    probe = sub.add_parser("probe-cli", help="Test a pinned WSL Codex CLI in a disposable workspace")
+    probe.add_argument("--live", action="store_true", required=True, help="Consume live Codex capacity")
+    probe.add_argument("--image", action="store_true")
+    probe.add_argument("--model")
+    probe.add_argument("--effort")
     sub.add_parser("validate")
-    sub.add_parser("serve").add_argument("--simulate", action="store_true")
+    sub.add_parser("start", help="Run live Codex, HTTPS and both dashboards until the terminal quits")
+    server = sub.add_parser("serve")
+    server.add_argument("--simulate", action="store_true")
+    server.add_argument(
+        "--enroll-local-browser",
+        action="store_true",
+        help="Allow one localhost browser enrollment with terminal confirmation",
+    )
+    browsers = sub.add_parser("browser", help="Manage read-only local dashboard access").add_subparsers(
+        dest="operation", required=True
+    )
+    browsers.add_parser("list")
+    browsers.add_parser("revoke").add_argument("--browser-id", required=True)
     owner = sub.add_parser("owner").add_subparsers(dest="operation", required=True)
     owner.add_parser("create").add_argument("--name", required=True)
     owner.add_parser("list")
@@ -47,6 +66,24 @@ def parser():
 
 def provision(db, args):
     auth = Auth(db)
+    if args.command == "browser":
+        if args.operation == "list":
+            rows = db.sql("""SELECT b.id,b.kid,k.owner,k.label,b.created,b.revoked
+                      FROM dashboard_browsers b JOIN keys k ON k.id=b.kid ORDER BY b.created""")
+            print(json.dumps([dict(row) for row in rows], indent=2))
+        else:
+            with db.tx():
+                row = found(
+                    db.sql(
+                        "SELECT kid FROM dashboard_browsers WHERE id=? AND revoked IS NULL", args.browser_id
+                    ).fetchone()
+                )
+                db.sql(
+                    "UPDATE dashboard_browsers SET revoked=? WHERE id=?", db.clock.now(), args.browser_id
+                )
+                db.audit(row["kid"], "dashboard.revoke", args.browser_id)
+            print("Local browser revoked.")
+        return
     if args.command == "owner":
         if args.operation == "create":
             owner = uid("owner")
@@ -81,9 +118,96 @@ def provision(db, args):
     print(token)
 
 
-def serve(cfg, simulation):
-    import uvicorn
+async def confirm_browser(phrase):
+    """Wait for the console without blocking request handling or shutdown."""
+    print(f"\nBrowser verification phrase  {phrase}")
+    print("Only approve if the phrase matches the one on your local dashboard.")
+    print("Type yes within two minutes to grant read-only access. Press Enter to decline.", flush=True)
+    try:
+        if os.name == "nt":
+            import msvcrt
 
+            answer = ""
+            while True:
+                if msvcrt.kbhit():
+                    char = msvcrt.getwche()
+                    if char in ("\r", "\n"):
+                        break
+                    answer = answer[:-1] if char == "\b" else answer + char
+                await asyncio.sleep(0.05)
+        else:
+            ready = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            loop.add_reader(sys.stdin, ready.set)
+            try:
+                await ready.wait()
+                answer = sys.stdin.readline()
+            finally:
+                loop.remove_reader(sys.stdin)
+    except asyncio.CancelledError:
+        print("Browser confirmation expired or cancelled.", flush=True)
+        raise
+    approved = answer.strip().lower() == "yes"
+    print("Browser approved." if approved else "Browser declined.", flush=True)
+    return approved
+
+
+def prepare_enrollment(cfg):
+    require(
+        cfg.server.access != "internet" and "localhost" in cfg.server.trusted_hosts,
+        400,
+        "private_only",
+        "Enrollment requires private access with localhost in trusted_hosts.",
+    )
+    require(
+        sys.stdin.isatty() and sys.stdout.isatty(),
+        400,
+        "private_terminal",
+        "Use an interactive private terminal.",
+    )
+    db = Store(cfg, Clock())
+    try:
+        authorized = []
+        for row in db.sql(
+            """SELECT k.id, o.name, k.label, k.policy FROM keys k JOIN owners o ON o.id=k.owner
+                          WHERE k.revoked IS NULL AND (k.expires IS NULL OR k.expires>?) AND k.certificate IS NULL
+                          ORDER BY o.name,k.created""",
+            db.clock.now(),
+        ):
+            policy = cfg.key_policies.get(row["policy"])
+            if policy and {"dashboard:read", "conversations:read"} <= policy.scopes:
+                authorized.append(row)
+        require(
+            authorized,
+            400,
+            "no_dashboard_key",
+            "Issue an active private key with dashboard:read and conversations:read before enrollment.",
+        )
+        print("Choose the account and device key that will determine dashboard visibility.")
+        for index, row in enumerate(authorized, 1):
+            print(f"{index}. {json.dumps(row['name'])} / {json.dumps(row['label'])} ({row['id']})")
+        choice = "1" if len(authorized) == 1 else input("Device number > ").strip()
+        require(
+            choice.isascii()
+            and choice.isdecimal()
+            and len(choice) <= 8
+            and 1 <= int(choice) <= len(authorized),
+            400,
+            "invalid_choice",
+            "Choose a listed device number.",
+        )
+        kid = authorized[int(choice) - 1]["id"]
+        Auth(db).current(kid).need("dashboard:read", "conversations:read")
+        print(
+            f"Read-only enrollment for device {kid}. Click Trust this browser within five minutes.",
+            flush=True,
+        )
+        return Enrollment(kid, confirm_browser)
+    finally:
+        db.close()
+
+
+def server_options(cfg):
     from .platforms.tls import PeerProtocol
 
     s = cfg.server
@@ -94,11 +218,7 @@ def serve(cfg, simulation):
         "Provision an HTTPS certificate and private key.",
     )
     internet = s.access == "internet"
-    print(
-        f"Harness API | {cfg.execution_profile} | {s.access} | idle {cfg.session_idle_timeout_seconds}s | simulation={simulation}"
-    )
-    uvicorn.run(
-        create_app(cfg, simulation=simulation),
+    return dict(
         host=s.bind,
         port=s.port,
         ssl_certfile=str(s.certificate),
@@ -114,14 +234,46 @@ def serve(cfg, simulation):
     )
 
 
+def serve(cfg, simulation, enroll_local_browser=False):
+    import uvicorn
+
+    require(
+        cfg.server.access != "internet" and not cfg.internet.enabled,
+        400,
+        "launcher_required",
+        "Use the reviewed internet section with .\\start.ps1 and a private server.access.",
+    )
+    options = server_options(cfg)
+    s = cfg.server
+    enrollment = prepare_enrollment(cfg) if enroll_local_browser else None
+    if s.access != "internet" and "localhost" in s.trusted_hosts:
+        print(f"Dashboard  {local_origin(s)}/dashboard", flush=True)
+    print(
+        f"Harness API | {cfg.execution_profile} | {s.access} | idle {cfg.session_idle_timeout_seconds}s | simulation={simulation}"
+    )
+    uvicorn.run(create_app(cfg, simulation=simulation, enrollment=enrollment), **options)
+
+
 def main():
     args = parser().parse_args()
     if os.name == "posix":
         os.umask(0o077)
     try:
+        if args.command == "start":
+            from .startup import start
+
+            start(args.config)
+            return
         cfg = load_config(args.config)
         if args.command == "validate":
             print("Valid configuration for", cfg.execution_profile)
+        elif args.command == "probe-cli":
+            from .adapters.probe import probe
+
+            try:
+                print(json.dumps(asyncio.run(probe(cfg, args)), indent=2))
+            except (KeyError, TypeError, AttributeError, ValueError) as exc:
+                raise SystemExit("Check the private qualification report and pins before probing.") from exc
         elif args.command == "doctor":
             registry = Registry(cfg)
             print(
@@ -138,7 +290,7 @@ def main():
         elif args.command in ("backup", "restore"):
             backup(cfg, args.archive, args.key_file, args.command == "restore")
         elif args.command == "serve":
-            serve(cfg, args.simulate)
+            serve(cfg, args.simulate, args.enroll_local_browser)
         else:
             if args.command == "init":
                 cfg.runtime_root.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -151,7 +303,7 @@ def main():
                     print("Initialized protected storage.")
             finally:
                 db.close()
-    except (OSError, ValueError, Fault, RuntimeError) as e:
+    except (OSError, ValueError, Fault, RuntimeError, EOFError) as e:
         raise SystemExit(
             e.message
             if isinstance(e, Fault)

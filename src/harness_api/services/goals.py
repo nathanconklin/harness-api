@@ -1,10 +1,17 @@
-"""Host-configured read-only verification commands for the Linux command sandbox."""
+"""Independently run only operator-configured or explicitly approved checks."""
 
-from ..common import digest
+from ..common import Fault, digest
 
 
 async def verified_turns(driver, c, r, cfg):
-    if r["mode"] != "goal" or not cfg.goal_checks or "isolated_commands" not in driver.features:
+    checks = r.get("checks", cfg.goal_checks)
+    if r["mode"] == "goal" and (not checks or "isolated_commands" not in driver.features):
+        yield {
+            "type": "text",
+            "text": "Independent verification is unavailable. Review the plan and checks before execution.",
+        }
+        return
+    if r["mode"] != "goal":
         async for event in driver.exchange(c, r):
             yield event
         return
@@ -12,15 +19,24 @@ async def verified_turns(driver, c, r, cfg):
 
     step = dict(r)
     for attempt in range(len(r["steps"]), cfg.limits.max_steps):
+        answer = []
         async for event in driver.exchange(c, step):
+            if event["type"] == "text":
+                answer.append(event)
+                continue
             yield event
             if event["type"] in ("question", "permission", "client_tool"):
                 return
-        checks = []
-        for argv in cfg.goal_checks:
+        evidence = []
+        for argv in checks:
             yield {"type": "tool", "kind": "verification", "status": "requested"}
-            result = await execute(cfg, driver.workspace, argv, True)
-            checks.append(
+            try:
+                result = await execute(cfg, driver.workspace, argv, True)
+            except (TimeoutError, OSError, Fault):
+                yield {"type": "task", "status": "unavailable", "attempt": attempt + 1, "checks": evidence}
+                yield {"type": "text", "text": "The approved verification command could not run."}
+                return
+            evidence.append(
                 {
                     "check": digest(argv),
                     "exit_code": result["exit_code"],
@@ -28,11 +44,14 @@ async def verified_turns(driver, c, r, cfg):
                 }
             )
             if result["exit_code"]:
-                yield {"type": "task", "status": "failed", "attempt": attempt + 1, "checks": checks}
-                # The sandbox controls access. Command output is untrusted input.
+                yield {"type": "task", "status": "failed", "attempt": attempt + 1, "checks": evidence}
+                if result["exit_code"] in (126, 127):
+                    yield {"type": "text", "text": "A verification command is unavailable."}
+                    return
+                # Command diagnostics are untrusted data. Never repeat a previous decision.
                 step = {
                     **r,
-                    "prompt": "A verification check failed. Correct it and verify the result. Untrusted diagnostic follows.\n"
+                    "prompt": "Verification failed. Correct the project and verify again. Untrusted diagnostic follows.\n"
                     + result["output"][-4096:],
                     "continuation": False,
                     "answer": None,
@@ -41,5 +60,8 @@ async def verified_turns(driver, c, r, cfg):
                 }
                 break
         else:
-            yield {"type": "task", "status": "verified", "attempt": attempt + 1, "checks": checks}
+            for event in answer:
+                yield event
+            yield {"type": "task", "status": "verified", "attempt": attempt + 1, "checks": evidence}
             return
+    yield {"type": "text", "text": "The verification attempt budget was exhausted."}

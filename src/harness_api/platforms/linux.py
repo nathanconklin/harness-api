@@ -83,8 +83,16 @@ def command(workspace, argv, readonly):
 class Group:
     def __init__(self, cfg):
         relative = Path("/proc/self/cgroup").read_text().strip().split("::")[-1].lstrip("/")
-        self.root = Path("/sys/fs/cgroup") / relative / uid("harness")
+        parent = Path("/sys/fs/cgroup") / relative
+        # A systemd service with DelegateSubgroup runs in a leaf. Put bounded
+        # children beside that leaf, never inside a populated cgroup.
+        delegated = parent.name == "harness-supervisor"
+        if delegated:
+            parent = parent.parent
+        self.root = parent / uid("harness")
         try:
+            if delegated:
+                (parent / "cgroup.subtree_control").write_text("+cpu +memory +pids")
             self.root.mkdir()
             for name, value in {
                 "memory.max": cfg.memory_mib * 1024**2,
@@ -102,6 +110,17 @@ class Group:
                 503, "cgroup_unavailable", "Delegate memory, CPU and PID controllers to the supervisor."
             ) from None
 
+    def wrap(self, args):
+        """Enter the bounded group before executing the controller or a project command."""
+        return [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys,os,pathlib; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); os.execv(sys.argv[2],sys.argv[2:])",
+            str(self.root / "cgroup.procs"),
+            *args,
+        ]
+
     def close(self):
         (self.root / "cgroup.kill").write_text("1")
         with contextlib.suppress(OSError):
@@ -116,12 +135,7 @@ async def execute(cfg, workspace, argv, readonly):
         # The helper joins the bounded group before exec. It never runs untrusted
         # input outside bwrap, even if cgroup enrollment fails.
         proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-I",
-            "-c",
-            "import sys,os,pathlib; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); os.execv(sys.argv[2],sys.argv[2:])",
-            str(group.root / "cgroup.procs"),
-            *args,
+            *group.wrap(args),
             env={"PATH": "/usr/bin:/bin"},
             cwd="/",
             stdin=asyncio.subprocess.DEVNULL,

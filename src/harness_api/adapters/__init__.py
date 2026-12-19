@@ -4,16 +4,47 @@ import asyncio
 import hashlib
 import json
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Protocol
 
-from ..common import require
+from ..common import digest, require
 from ..config import IMAGE, ROUTES
+from .cli import CodexCLI
 from .mock import Mock
+
+
+class Driver(Protocol):
+    """The supervisor owns lifecycle and durable state for every transport."""
+
+    native_id: str | None
+    healthy: bool
+
+    async def start(self, conversation: dict, run: dict) -> str: ...
+    def turn(self, conversation: dict, run: dict) -> AsyncIterator[dict]: ...
+    async def close(self) -> None: ...
+
+
+LIVE_DRIVERS = {"codex": CodexCLI}
 
 
 def hash_file(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def qualification_identity(cfg):
+    import platform
+
+    return digest(
+        [
+            platform.release(),
+            os.getenv("WSL_DISTRO_NAME"),
+            cfg.harnesses["codex"].model_dump(mode="json"),
+            cfg.isolation.model_dump(mode="json", exclude={"qualification", "development_sources"}),
+            sorted(cfg.isolation.development_sources),
+        ]
+    )
 
 
 def identity(path):
@@ -37,7 +68,7 @@ class Registry:
                 self.reports[route] = {
                     "features": ["fixture"]
                     if route == IMAGE
-                    else ["fixture", "client_tools", "questions", "permissions", "resume"]
+                    else ["fixture", "client_tools", "questions", "permissions", "resume", "image_input"]
                 }
                 if provider == "codex" and route != IMAGE:
                     self.reports[route]["features"].append("turn_settings")
@@ -62,8 +93,12 @@ class Registry:
         )
         return tuple(identity(path) for path in paths)
 
-    def validate(self, route, provider):
+    def validate(self, route, provider, *, probe=False):
         cfg = self.cfg
+        if provider not in LIVE_DRIVERS:
+            raise ValueError("Adapter deferred. Only the Codex CLI is available.")
+        if cfg.execution_profile not in LIVE_DRIVERS[provider].profiles:
+            raise ValueError("Codex CLI requires a qualified WSL 2 host.")
         h = cfg.harnesses.get(provider)
         if not h or not h.enabled:
             raise ValueError("Adapter disabled.")
@@ -83,6 +118,7 @@ class Registry:
             raise ValueError("Run platform and adapter qualification.")
         report = json.loads(cfg.isolation.qualification.read_text())[route]
         for name, value in dict(
+            transport=LIVE_DRIVERS[provider].transport,
             profile=profile,
             version=h.qualified_version,
             executable_sha256=hash_file(binary),
@@ -90,39 +126,24 @@ class Registry:
             credential_ref=h.credential_ref,
             login_permitted=True,
             isolation_verified=True,
-            live_verified=True,
+            **({} if probe else {"live_verified": True}),
         ).items():
             if not value or type(report.get(name)) is not type(value) or report.get(name) != value:
                 raise ValueError("Repeat live and isolation qualification.")
+        if "environment" in report and report["environment"] != qualification_identity(cfg):
+            raise ValueError("Isolation or model settings changed. Run .\\start.ps1 -Qualify.")
         features = report["features"]
         if not isinstance(features, list) or not all(isinstance(x, str) for x in features):
             raise ValueError("Missing capability report.")
-        supported = {
-            "codex": {
-                "resume",
-                "questions",
-                "permissions",
-                "workspace_approvals",
-                "isolated_commands",
-                "client_tools",
-                "turn_settings",
-                "read_reference",
-                "image",
-            },
-            "antigravity": {"resume", "permissions", "workspace_approvals"},
-            "claude": {"resume"},
-        }
-        if set(features) - supported[provider] or (
-            "read_reference" in features and "isolated_commands" not in features
+        if set(features) - LIVE_DRIVERS[provider].capabilities(route) or (
+            "read_reference" in features and not {"isolated_commands", "permissions"} <= set(features)
         ):
             raise ValueError("Unsupported capabilities in qualification report.")
-        if provider != "codex" and ("isolated_commands" in features or "client_tools" in features):
-            raise ValueError("This driver does not implement the Codex dynamic tools interface.")
-        if "isolated_commands" in features and profile not in ("wsl2", "linux"):
-            raise ValueError("The Linux command broker requires a Linux runtime.")
         if h.default_model not in h.models:
             raise ValueError("Unknown default model.")
         for name, m in h.models.items():
+            if report.get("tokenizers", {}).get(name) != m.tokenizer:
+                raise ValueError("Qualify the selected model tokenizer.")
             if (m.default_effort or h.default_reasoning_effort) not in m.efforts or not set(
                 m.efforts
             ) <= set(report["models"][name]):
@@ -157,11 +178,10 @@ class Registry:
     def features(self, route):
         return self.reports[route]["features"]
 
-    def driver(self, route, workspace):
+    def driver(self, route, workspace) -> Driver:
         require(self.available(route), 503, "adapter_unavailable", "Check adapter qualification.")
         if self.simulation:
             return Mock(self)
-        from .native import Native
 
         require(
             self.validate(route, ROUTES[route]) == self.reports[route],
@@ -169,4 +189,4 @@ class Registry:
             "qualification_changed",
             "Requalify the adapter.",
         )
-        return Native(self.cfg, route, workspace, self.features(route))
+        return LIVE_DRIVERS[ROUTES[route]](self.cfg, route, workspace, self.features(route))

@@ -3,11 +3,13 @@ param(
     [string]$Distribution='Ubuntu',
     [string]$WslRuntimeRoot,
     [string]$RuntimeRoot=(Join-Path $env:LOCALAPPDATA 'HarnessAPI'),
+    [switch]$EnrollLocalBrowser,
     [switch]$Simulate
 )
 $ErrorActionPreference='Stop'
 $serverArgs=@('serve')
 if ($Simulate) {$serverArgs+='--simulate'}
+if ($EnrollLocalBrowser) {$serverArgs+='--enroll-local-browser'}
 Write-Output "Starting Harness API using $ExecutionProfile"
 if ($ExecutionProfile -eq 'wsl2') {
     $homePath=(wsl.exe --distribution $Distribution --exec printenv HOME).Trim()

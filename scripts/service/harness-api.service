@@ -13,6 +13,7 @@ TimeoutStopSec=75
 NoNewPrivileges=yes
 PrivateTmp=yes
 Delegate=cpu memory pids
+DelegateSubgroup=harness-supervisor
 
 [Install]
 WantedBy=default.target

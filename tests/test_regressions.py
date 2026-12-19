@@ -169,6 +169,7 @@ def test_live_qualification_invalidated_on_change(env, tmp_path):
     for path in (program, launcher):
         path.write_bytes(b"fixture")
         path.chmod(0o700)
+    cfg.execution_profile = "wsl2"
     profile = cfg.execution_profile
     h = cfg.harnesses["codex"]
     h.executable = {profile: str(program)}
@@ -178,6 +179,7 @@ def test_live_qualification_invalidated_on_change(env, tmp_path):
     cfg.isolation.launcher_sha256 = {profile: hash_file(launcher)}
     cfg.isolation.qualification = tmp_path / "report.json"
     record = dict(
+        transport="codex-cli",
         profile=profile,
         version="fixture",
         executable_sha256=hash_file(program),
@@ -189,6 +191,13 @@ def test_live_qualification_invalidated_on_change(env, tmp_path):
         features=[],
         models={name: model.efforts for name, model in h.models.items()},
     )
+    for invalid in (
+        dict(transport="app-server"),
+        dict(live_verified=False),
+        dict(features=["turn_settings"]),
+    ):
+        cfg.isolation.qualification.write_text(json.dumps({CODEX: record | invalid}))
+        assert not Registry(cfg).available(CODEX)
     cfg.isolation.qualification.write_text(json.dumps({CODEX: record}))
     registry = Registry(cfg)
     assert list(registry.reports) == [CODEX]

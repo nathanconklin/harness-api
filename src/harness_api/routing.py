@@ -55,6 +55,7 @@ class Router:
                 dict(
                     id=route,
                     adapter=ROUTES[route],
+                    transport=self.registry.reports[route].get("transport", "fixture"),
                     available=True,
                     endpoints=["images.generations"] if image else ["chat.completions", "responses"],
                     default_model=h.image_orchestrator if image else h.default_model,
@@ -71,12 +72,23 @@ class Router:
                     underlying_models=[
                         dict(
                             id=k,
+                            tokenizer=self.registry.reports[route].get("tokenizers", {}).get(k),
                             efforts=v,
                             default_effort=h.models[k].default_effort or h.default_reasoning_effort,
                         )
                         for k, v in self.choices(who, route).items()
                     ],
                     features=self.registry.features(route),
+                    input_modalities=["text", "image"]
+                    if "image_input" in self.registry.features(route)
+                    and {"files:read", "files:write"} <= who.policy.scopes
+                    else ["text"],
+                    output_formats=["png"] if image else ["text", "json_object", "json_schema"],
+                    goal_verification=None
+                    if image or not who.policy.max_goal_seconds
+                    else "configured"
+                    if self.cfg.goal_checks
+                    else "reviewed_plan",
                 )
             )
         return dict(

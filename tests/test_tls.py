@@ -63,10 +63,10 @@ def issue(folder, label, issuer=None):
     return key, cert, pem, private
 
 
-def connect(server, client):
+def connect(server, client, hostname="localhost"):
     si, so, ci, co = (ssl.MemoryBIO() for _ in range(4))
     server_tls = server.wrap_bio(si, so, server_side=True)
-    client_tls = client.wrap_bio(ci, co, server_hostname="localhost")
+    client_tls = client.wrap_bio(ci, co, server_hostname=hostname)
     ready = set()
     for _ in range(20):
         for peer, source, target in [(client_tls, co, si), (server_tls, so, ci)]:

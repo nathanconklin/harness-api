@@ -28,7 +28,7 @@ ALIASES = {
     },
 }
 SCOPES = set(
-    "models:read conversations:read conversations:write conversations:delete conversations:export conversations:import files:read files:write runs:execute runs:control interactions:answer permissions:decide plans:approve settings:override_model settings:override_effort sessions:control".split()
+    "dashboard:read dashboard:host models:read conversations:read conversations:write conversations:delete conversations:export conversations:import files:read files:write runs:execute runs:control interactions:answer permissions:decide plans:approve settings:override_model settings:override_effort sessions:control".split()
 )
 
 
@@ -60,6 +60,7 @@ class Strict(BaseModel):
 
 
 class Model(Strict):
+    tokenizer: Literal["o200k_base", "cl100k_base"] | None = None
     efforts: list[str] = ["provider_default"]
     default_effort: str | None = None
 
@@ -96,7 +97,23 @@ class Server(Strict):
     private_key: Path | None = None
     access: Literal["loopback", "personal_vpn", "internet"] = "personal_vpn"
     client_ca: Path | None = None
+    dashboard_ca: Path | None = None
     trusted_hosts: list[str] = ["localhost", "127.0.0.1", "[::1]"]
+
+
+class Internet(Strict):
+    enabled: bool = False
+    bind: Literal["127.0.0.1"] = "127.0.0.1"
+    port: int = Field(default=9444, gt=0, lt=65536)
+    hostname: str = ""
+    certificate: Path | None = None
+    private_key: Path | None = None
+    client_ca: Path | None = None
+    client_crl: Path | None = None
+    connections: int = Field(default=32, ge=2, le=512)
+    active_per_device: PositiveInt = 4
+    requests_per_minute: PositiveInt = 60
+    body_seconds: PositiveInt = 30
 
 
 class Limits(Strict):
@@ -145,9 +162,12 @@ class Settings(Strict):
     execution_profile: Literal["auto", "wsl2", "windows", "linux", "macos"] = "auto"
     wsl_distribution: str | None = None
     server: Server = Server()
+    internet: Internet = Internet()
     isolation: Isolation = Isolation()
     limits: Limits = Limits()
-    key_policies: dict[str, Policy] = {"personal": Policy(scopes=SCOPES, allowed_routes=set(ROUTES))}
+    key_policies: dict[str, Policy] = {
+        "personal": Policy(scopes=SCOPES - {"dashboard:host"}, allowed_routes=set(ROUTES))
+    }
     session_idle_timeout_seconds: PositiveInt = 1800
     goal_checks: list[list[str]] = []
     event_retention_days: PositiveInt | None = None

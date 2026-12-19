@@ -50,16 +50,22 @@ async def relay(reader, writer):
         writer.close()
 
 
-async def main(path):
+async def main(path, listen_fd=None):
     os.umask(0o077)
     if not path.is_absolute() or path.stat().st_mode & 0o077:
         raise SystemExit("Use a private absolute directory")
-    server = await asyncio.start_unix_server(relay, path=path / "provider.sock", limit=8192)
-    async with server:
-        await server.serve_forever()
+    # Bind explicitly. asyncio's path argument can unlink another running relay.
+    with socket.socket(socket.AF_UNIX, fileno=listen_fd) as sock:
+        if listen_fd is None:
+            sock.bind(str(path / "provider.sock"))
+        server = await asyncio.start_unix_server(relay, sock=sock, limit=8192)
+        async with server:
+            await server.serve_forever()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("profile", type=Path)
-    asyncio.run(main(parser.parse_args().profile))
+    parser.add_argument("--listen-fd", type=int)
+    args = parser.parse_args()
+    asyncio.run(main(args.profile, args.listen_fd))

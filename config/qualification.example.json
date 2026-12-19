@@ -1,18 +1,63 @@
 {
   "harness-api-codex": {
+    "transport": "codex-cli",
     "profile": "wsl2",
     "version": "0.179.0",
     "executable_sha256": "<SHA256_OF_INSTALLED_EXECUTABLE>",
     "launcher_sha256": "<SHA256_OF_REVIEWED_LAUNCHER>",
-    "credential_ref": "<CODEX_PERSONAL_LOGIN_REFERENCE>",
+    "credential_ref": "<ABSOLUTE_PRIVATE_CODEX_PROFILE_DIRECTORY>",
     "login_permitted": false,
     "isolation_verified": false,
     "live_verified": false,
     "internet_permitted": false,
-    "features": [],
+    "features": [
+      "resume",
+      "questions",
+      "permissions",
+      "isolated_commands",
+      "client_tools"
+    ],
     "models": {
-      "<CODEX_MODEL>": [],
-      "<ALTERNATE_CODEX_MODEL>": []
+      "<CODEX_MODEL>": [
+        "provider_default",
+        "low",
+        "medium",
+        "high"
+      ],
+      "<ALTERNATE_CODEX_MODEL>": [
+        "provider_default",
+        "medium",
+        "high"
+      ]
     }
+  },
+  "harness-api-codex-image": {
+    "transport": "codex-cli",
+    "profile": "wsl2",
+    "version": "0.179.0",
+    "executable_sha256": "<SHA256_OF_INSTALLED_EXECUTABLE>",
+    "launcher_sha256": "<SHA256_OF_REVIEWED_LAUNCHER>",
+    "credential_ref": "<ABSOLUTE_PRIVATE_CODEX_PROFILE_DIRECTORY>",
+    "login_permitted": false,
+    "isolation_verified": false,
+    "live_verified": false,
+    "internet_permitted": false,
+    "features": [
+      "image"
+    ],
+    "models": {
+      "<CODEX_MODEL>": [
+        "provider_default",
+        "low",
+        "medium",
+        "high"
+      ],
+      "<ALTERNATE_CODEX_MODEL>": [
+        "provider_default",
+        "medium",
+        "high"
+      ]
+    },
+    "image_generator": "<VERIFIED_IMAGE_GENERATOR>"
   }
 }

@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..common import Fault, encode, fields, parse, require
 from ..routing import one
+from ..services.contracts import response_contract, schema_contract
 from ..services.runs import public_run
 
 router = APIRouter()
@@ -34,7 +35,7 @@ def key(request):
     return request.headers.get("idempotency-key")
 
 
-def msg(value, refs):
+def msg(value, refs, images=None):
     if isinstance(value, str):
         return value
     require(isinstance(value, list))
@@ -44,6 +45,12 @@ def msg(value, refs):
         if x.get("type") in ("input_text", "output_text", "text"):
             require(isinstance(x.get("text"), str))
             out.append(x["text"])
+        elif x.get("type") in ("input_image", "image_url"):
+            require(
+                images is not None, 400, "unsupported_content", "Only the new user turn may contain images."
+            )
+            images.append(x)
+            out.append(f"[Attached image {len(images)}]")
         elif x.get("type") in ("input_file", "file"):
             file = x.get("file", x)
             require(isinstance(file, dict) and isinstance(file.get("file_id"), str), param="file_id")
@@ -104,6 +111,7 @@ def validate_tools(data, who, endpoint):
             isinstance(schema, dict) and schema.get("type") == "object" and len(encode(schema)) <= 16384,
             param="tools",
         )
+        schema_contract(schema)
         if who.policy.chatbot:
             expected = {
                 "document_search": {"query": "string"},
@@ -114,6 +122,17 @@ def validate_tools(data, who, endpoint):
                 isinstance(schema.get("properties"), dict)
                 and all(isinstance(v, dict) for v in schema["properties"].values())
                 and name in expected
+                and schema.get("required")
+                == [
+                    {"document_search": "query", "document_read": "file_id", "python_analysis": "code"}[
+                        name
+                    ]
+                ]
+                and (
+                    name != "python_analysis"
+                    or schema["properties"].get("file_ids")
+                    == {"type": "array", "items": {"type": "string"}, "maxItems": 10}
+                )
                 and schema.get("additionalProperties") is False
                 and {k: v.get("type") for k, v in schema.get("properties", {}).items()} == expected[name],
                 400,
@@ -122,7 +141,10 @@ def validate_tools(data, who, endpoint):
             )
 
 
-def submit(request, data, endpoint, path_id=None):
+async def submit(request, data, endpoint, path_id=None):
+    from ..common import digest
+    from ..services.parsing import prepare
+
     svc = request.app.state.runs
     who = request.state.who
     who.need("runs:execute", "conversations:write")
@@ -137,6 +159,18 @@ def submit(request, data, endpoint, path_id=None):
         request.headers.get("x-harness-underlying-model"),
         version(request),
     ]
+    ext = data.get("harness", {})
+    if (
+        isinstance(ext, dict)
+        and ext.get("attachments")
+        and not (
+            key(request)
+            and svc.db.sql(
+                "SELECT 1 FROM ledger WHERE owner=? AND key=?", who.owner, digest(key(request))
+            ).fetchone()
+        )
+    ):
+        request.state.prepared = await prepare(svc, who, ext["attachments"])
     with svc.db.tx():
         ticket, duplicate = svc.db.dedup(
             who.owner, key(request), identity, lambda: dispatch(request, data, endpoint, path_id)
@@ -187,6 +221,7 @@ def dispatch(request, data, endpoint, path_id=None):
     common = {"model", "stream", "harness"}
     history = []
     refs = {}
+    images = []
     if endpoint == "images":
         fields(data, common | {"prompt", "quality", "background", "size", "output_format", "n"})
         for field, allowed in {
@@ -210,9 +245,26 @@ def dispatch(request, data, endpoint, path_id=None):
     else:
         validate_tools(data, who, endpoint)
         normal = (
-            {"messages", "reasoning_effort", "max_tokens", "n", "stream_options"}
+            {
+                "messages",
+                "reasoning_effort",
+                "max_tokens",
+                "max_completion_tokens",
+                "response_format",
+                "n",
+                "stream_options",
+            }
             if endpoint == "chat"
-            else {"input", "instructions", "reasoning", "previous_response_id", "conversation", "store"}
+            else {
+                "input",
+                "instructions",
+                "reasoning",
+                "previous_response_id",
+                "conversation",
+                "store",
+                "text",
+                "max_output_tokens",
+            }
         )
         if path_id:
             normal.update({"mode", "plan_id", "plan_revision", "expected_conversation_version"})
@@ -221,6 +273,14 @@ def dispatch(request, data, endpoint, path_id=None):
         require(isinstance(data.get("instructions", ""), str), param="instructions")
         if "stream_options" in data:
             fields(data["stream_options"], {"include_usage"})
+            require(
+                type(data["stream_options"].get("include_usage", False)) is bool, param="stream_options"
+            )
+        limit_key = "max_completion_tokens" if endpoint == "chat" else "max_output_tokens"
+        if limit_key in data:
+            require("max_tokens" not in data, param=limit_key)
+            data["max_tokens"] = data.pop(limit_key)
+        data["_schema"] = response_contract(data, endpoint)
         if "max_tokens" in data:
             require(type(data["max_tokens"]) is int and 0 < data["max_tokens"] <= 65536, param="max_tokens")
         vals = data.get("messages" if endpoint == "chat" else "input")
@@ -272,7 +332,16 @@ def dispatch(request, data, endpoint, path_id=None):
                 "route_changed",
                 "Tool result must use the original model.",
             )
-            return svc.reply(who, iid, {"result": last.get("content", last.get("output"))}, None, None)
+            return svc.reply(
+                who,
+                iid,
+                {
+                    "result": last.get("content", last.get("output")),
+                    "finish_tools": data.get("tools") == [],
+                },
+                None,
+                None,
+            )
         require(last and last.get("role") == "user", param="messages")
         instructions = []
         for item in vals:
@@ -280,12 +349,17 @@ def dispatch(request, data, endpoint, path_id=None):
             if role in ("system", "developer"):
                 instructions.append(msg(item.get("content"), refs))
             elif role in ("user", "assistant"):
-                history.append(dict(role=role, content=msg(item.get("content"), refs)))
+                history.append(
+                    dict(
+                        role=role, content=msg(item.get("content"), refs, images if item is last else None)
+                    )
+                )
             elif role == "tool" and who.policy.chatbot:
                 raise Fault(409, "stale_tool_call", "Unbound tool history.")
             else:
                 raise Fault(400, "invalid_role", "Unsupported message role.", "role")
         prompt = history.pop()["content"]
+        data["_images"] = images
         if instructions:
             data["instructions"] = "\n".join(instructions + [data.get("instructions", "")])
         if cid and not history and not prompt.startswith("/") and not ext and not path_id:
@@ -338,6 +412,7 @@ def dispatch(request, data, endpoint, path_id=None):
         prompt,
         list(refs.values()),
         version(request, data.get("expected_conversation_version")),
+        getattr(request.state, "prepared", None),
     )
 
 
@@ -359,7 +434,11 @@ def validate_continuation(request, data, run):
     require(
         selected in (None, run["effective"]["underlying_model"])
         and effort in (None, run["effective"]["reasoning_effort"])
-        and ext.get("adapter", run["adapter"]) == run["adapter"],
+        and ext.get("adapter", run["adapter"]) == run["adapter"]
+        and not data.get("_images")
+        and (data.get("_schema") is None or data["_schema"] == run.get("response_schema"))
+        and data.get("max_tokens", run.get("max_tokens")) == run.get("max_tokens")
+        and data.get("tools", run["tools"]) in (run["tools"], []),
         409,
         "settings_changed",
         "Continuation must use the pinned run settings.",
@@ -386,8 +465,11 @@ async def wait_for_exchange(request, ticket, endpoint):
         events = db.events(ticket["cid"], offset)
         for event in events:
             offset = event["id"]
-            if event["data"].get("output_id") == ticket["oid"] and event["type"] == "text.delta":
-                yield "text", event["data"]["text"]
+            if event["data"].get("output_id") == ticket["oid"] and event["type"] in (
+                "text.delta",
+                "activity.delta",
+            ):
+                yield event["type"].split(".")[0], event["data"]["text"]
         if len(events) == 100:
             continue
         row = db.sql("SELECT data FROM outputs WHERE id=?", ticket["oid"]).fetchone()
@@ -456,6 +538,12 @@ async def stream(request, ticket, endpoint):
         text_started = False
     try:
         async for kind, value in wait_for_exchange(request, ticket, endpoint):
+            if kind == "activity":
+                if endpoint == "chat":
+                    yield chunk({"reasoning_content": value})
+                elif request.headers.get("x-harness-activity") == "true":
+                    yield packet("harness.activity.delta", delta=value)
+                continue
             if kind == "text":
                 delta = value
             else:
@@ -496,6 +584,21 @@ async def stream(request, ticket, endpoint):
             for index, call in enumerate(choice["message"].get("tool_calls", [])):
                 yield chunk({"tool_calls": [dict(call, index=index)]})
             yield chunk({}, choice["finish_reason"])
+            if r.get("include_usage") and result.get("usage"):
+                yield (
+                    "data: "
+                    + encode(
+                        dict(
+                            id=ticket["oid"],
+                            object="chat.completion.chunk",
+                            model=r["model"],
+                            created=result["created"],
+                            choices=[],
+                            usage=result["usage"],
+                        )
+                    )
+                    + "\n\n"
+                )
             yield "data: [DONE]\n\n"
         else:
             for index, call in enumerate(result["output"]):
@@ -550,7 +653,7 @@ async def stream(request, ticket, endpoint):
 
 async def invoke(request, endpoint):
     data = await body(request)
-    ticket = submit(request, data, endpoint)
+    ticket = await submit(request, data, endpoint)
     headers = ticket_headers(ticket)
     if data.get("stream"):
         return StreamingResponse(
@@ -595,7 +698,7 @@ async def response(oid: str, request: Request):
 @router.post("/harness/conversations/{cid}/runs", status_code=202)
 async def new_run(cid: str, request: Request):
     data = await body(request)
-    ticket = submit(request, data, "responses", cid)
+    ticket = await submit(request, data, "responses", cid)
     return JSONResponse(
         public_run(request.app.state.runs.db.run(ticket["rid"])),
         status_code=202,

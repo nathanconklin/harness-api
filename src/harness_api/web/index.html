@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harness API · Terminal monitor</title>
+<link rel="stylesheet" href="/dashboard/dashboard.css">
+<script defer src="/dashboard/dashboard.js"></script>
+</head>
+<body>
+<header><div class="brand"><svg width="31" height="31" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" fill="#15373a" stroke="#397273"/><path d="m8 10 6 6-6 6m8-1h8" stroke="#7ee7d1" stroke-width="2.5" stroke-linejoin="round"/></svg>Harness API</div>
+<span class="divider"></span> <span class="dim">Terminal monitor</span>
+<div class="right"><span id="profile"></span><span id="access" hidden></span><span id="link" role="status">Connecting</span>
+<button id="logout" hidden>Sign out</button></div></header>
+<main id="signin" hidden>
+<section class="signin-card">
+<div class="eyebrow">PRIVATE DASHBOARD</div>
+<div id="enrollment" hidden>
+<h1>Trust this browser</h1>
+<p>Open the dashboard on this computer without a code. Local access is read-only.</p>
+<button type="button" class="primary" id="trust">Trust this browser</button>
+<div id="verification" role="status" hidden>
+<p>Compare this phrase with the one in the terminal running Harness API. Type <strong>yes</strong> there only if they match.</p>
+<code id="phrase"></code>
+</div>
+<div class="separator">OR USE A PAIRING CODE</div>
+</div>
+<form id="login">
+<h1>Pair this browser</h1>
+<p>Run this command on an authorized device.</p>
+<code>harness-client dashboard pair</code>
+<label for="code">One-time code</label>
+<input id="code" required autocomplete="one-time-code" maxlength="16" placeholder="12 characters" spellcheck="false">
+<button class="primary">Connect dashboard</button>
+</form>
+<p id="login-error" role="alert"></p>
+</section></main>
+<main id="board" hidden>
+<div id="stats"></div>
+<section class="table-panel">
+<div class="heading"><h1>Harnesses <span id="total"></span></h1><span id="asof"></span>
+<div class="right"><button id="prev" aria-label="Previous page">←</button><span id="page"></span><button id="next" aria-label="Next page">→</button></div></div>
+<div class="row labels"><span>Harness / ID</span><span>Status</span><span>Started</span><span>Elapsed</span><span>Idle left</span><span>Last 30 min<span class="now">Now</span></span><span></span></div>
+<div id="rows"></div>
+</section>
+<section class="log"><div class="heading"><h2>Recent activity</h2><span id="observer"></span></div><div id="events"></div></section>
+</main>
+<dialog id="drawer">
+<div class="heading"><h2 id="title"></h2><button id="close" class="right" aria-label="Close details">×</button></div>
+<div id="details"></div><div id="actions"></div><p id="notice" role="status"></p>
+</dialog>
+<dialog id="confirm">
+<h2 id="question"></h2><pre id="review"></pre>
+<div class="right"><button id="back">Go back</button><button id="apply" class="primary">Confirm</button></div>
+</dialog>
+</body></html>

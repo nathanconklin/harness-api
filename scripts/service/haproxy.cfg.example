@@ -1,0 +1,22 @@
+# Dedicated TCP frontend. Install separately on the same Linux host.
+global
+    maxconn 64
+    user haproxy
+    group haproxy
+
+defaults
+    mode tcp
+    timeout connect 5s
+    timeout client 15m
+    timeout server 15m
+
+frontend harness_public
+    bind :443
+    stick-table type ip size 100k expire 60s store conn_cur,conn_rate(60s)
+    tcp-request connection track-sc0 src
+    tcp-request connection reject if { sc0_conn_cur gt 12 }
+    tcp-request connection reject if { sc0_conn_rate gt 60 }
+    default_backend harness_mtls
+
+backend harness_mtls
+    server harness 127.0.0.1:9444 maxconn 32

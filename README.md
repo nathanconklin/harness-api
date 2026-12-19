@@ -1,10 +1,38 @@
 # Harness API
 
+## Start the app
+
+From the project folder in Windows PowerShell, run this single command.
+
+```powershell
+.\start.ps1
+```
+
+**The terminal dashboard opens on screen. Press Q, press Ctrl+C or close that terminal to stop the API, web dashboard and workers started by this session.** Closing a browser tab leaves the app running.
+
+- Applications can use [https://localhost:9443/v1](https://localhost:9443/v1) with a device API key. [Connect an application](docs/api.md).
+- Open [https://localhost:9443/dashboard](https://localhost:9443/dashboard) in a browser when you want it. [Local read-only enrollment and remote pairing](docs/dashboard.md) are available. The launcher leaves your browser closed.
+- In Codex in this folder, say **“Please start my app”** or **“Can you start my app?”**. [Project instructions](AGENTS.md) open the same launcher in a visible terminal.
+
+**First run** uses Ubuntu on WSL 2 by default. Choose `auto` for guided qualification. Review the native Codex CLI, dedicated login, model, reasoning effort and optional tokenizer. The checks use real provider capacity after you type `test`. Review the evidence and type `approve` to save passing capabilities privately. See [first launch](docs/operations.md#first-launch) for prerequisites, certificate trust and other distributions. Use `.\start.ps1 -Qualify` to repeat the checks after a change.
+
+**Every launch** sends one small real prompt to Codex. This uses provider capacity. The app waits up to 60 seconds for the exact reply, checks authenticated HTTPS access, and opens for requests when the terminal displays live data. Failure stops the launch. The test leaves no saved conversation.
+
+## How it works
+
 A personal HTTPS gateway for persistent, local agent sessions. The FastAPI service owns conversations, files, approvals, replay and idle timers. One supervisor owns each SQLite data root. Portable protocol adapters communicate with a separate isolation launcher.
 
-**Current release is for offline evaluation.** Run the deterministic fixture to exercise the workflow below. Live discovery starts empty. The Codex, Claude Code and Antigravity protocol drivers require platform qualification. Linux isolation still needs a working delegated host and a live login check. Native Windows and macOS isolation launchers are outstanding. The [verification report](docs/verification.md) separates tested behavior from release requirements.
+**The only live integration is the interactive Codex CLI on WSL 2.** A compatible conversation keeps one terminal until you stop it or its idle timer expires. Text and image routes require separate qualification. Codex App Server, Claude Code, Antigravity and other native execution profiles are deferred. The [verification report](docs/verification.md) lists remaining live checks. The fixture can serve test requests and drive both dashboards without a provider login.
 
-## Start in WSL 2
+## Working with a project
+
+Use the [client commands](docs/api.md#connection-profiles-and-bookmarks) from Windows, Linux or macOS. Upload a project and use `/plan` to inspect it read-only. Review the proposed tasks, success criteria and exact commands before approving the plan. A live `/goal` runs the checks independently in an isolated read-only workspace. Failed or unavailable verification leaves work paused when the supervisor cannot continue.
+
+Use [private VPN access](docs/operations.md#tls-and-credentials) for a remote dashboard. An optional [Internet API listener](docs/operations.md#optional-public-api) runs under the same terminal session and is **disabled by default**. Both dashboards and pairing stay private.
+
+## Advanced usage
+
+### Offline fixture in WSL 2
 
 Use Python 3.12 or newer, a private Linux home directory, and a trusted TLS certificate for the hostname you will use. The example separates source on the shared drive from Linux runtime data. For a disposable fixture installation, run in Bash from the repository root.
 
@@ -37,6 +65,31 @@ harness-client credentials
 harness-client models
 harness-client create
 ```
+
+### Monitor harnesses
+
+On a configured Windows and WSL installation, the dashboard runs inside the same HTTPS service. Stop any existing foreground instance before starting it again. For one-time enrollment, run this from the project root in PowerShell.
+
+```powershell
+.\scripts\dev.ps1 -EnrollLocalBrowser
+```
+
+Open [https://localhost:9443/dashboard](https://localhost:9443/dashboard) and select **Trust this browser**. Compare the phrase on the page with the one in PowerShell and type `yes` there if they match. The dashboard opens in **Local · Read-only** mode. Bookmark that page. Stop the enrollment process with Ctrl+C. On subsequent live starts use `.\start.ps1`. See the [local setup guide](docs/dashboard.md#trust-a-local-browser) for installation, fixture settings, revocation and troubleshooting.
+
+For the terminal view or remote browser pairing, run one of these commands from an authorized client.
+
+```bash
+harness-client dashboard
+harness-client dashboard pair
+```
+
+The first opens a separate client for an already running API. Quitting that client leaves the API running. The second prints the HTTPS dashboard URL and a single-use code valid for five minutes. On a remote device, use your trusted private VPN hostname and enter the code. Keep the API key in your client.
+
+Both views show running terminals, work in progress, idle time remaining, paused and waiting tasks, recent starts and stops, and a 30-minute activity band. A paused task can outlast its terminal. Select a row to inspect it and confirm permitted controls. The [dashboard guide](docs/dashboard.md) covers device access, keyboard shortcuts and read-only standalone sessions.
+
+### Use a real Codex CLI
+
+Set up a separate live installation using the [WSL 2 qualification steps](docs/isolation.md#wsl-2-and-linux). Run `harness-admin doctor` to see which routes are available. After qualification, use `.\start.ps1` from Windows PowerShell. For a separately managed server without the terminal dashboard, use `harness-admin serve` with an independently managed relay. Only approved routes appear in discovery. The service never falls back to another provider.
 
 ### Reopen a project from a second device
 
@@ -72,6 +125,6 @@ Read the plan before submitting the versioned goal. Commands that start work ret
 - [Installation and recovery](docs/operations.md) covers all four profiles, service management, remote access, backup and restore.
 - [Isolation and adapter qualification](docs/isolation.md) describes the security boundary and live dependencies.
 - [Test and release report](docs/verification.md) lists commands, evidence and remaining checks.
-- [Configuration reference by example](config/harness.example.yaml) includes all routes, policy scopes, budgets and per-model settings.
+- [Configuration reference by example](config/harness.example.yaml) includes the Codex routes, policy scopes, budgets and per-model settings.
 
 Run `bash scripts/test.sh` or `./scripts/test.ps1` in a development environment installed with the dev extra. No provider login is used by the offline tests.

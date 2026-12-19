@@ -52,9 +52,9 @@ class Local:
 
 
 @contextmanager
-def gateway(deployment):
+def gateway(deployment, *, enrollment=None):
     cfg, clock, auth = deployment
-    app = create_app(cfg, simulation=True, testing=True, clock=clock)
+    app = create_app(cfg, simulation=True, testing=True, clock=clock, enrollment=enrollment)
     with asyncio.Runner() as runner:
         # Keep cross-thread completion callbacks moving even in socketpair-denying CI.
         loop = runner.get_loop()

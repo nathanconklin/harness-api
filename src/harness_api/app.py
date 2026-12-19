@@ -11,10 +11,11 @@ from starlette.exceptions import HTTPException
 
 from .adapters import Registry
 from .adapters.mock import configure
-from .api import inference, resources
+from .api import dashboard, inference, resources
 from .common import Clock, Fault, require, uid
 from .routing import Router
 from .security import Auth
+from .services.monitor import Monitor
 from .services.runs import Runs
 from .storage import Store
 
@@ -57,7 +58,19 @@ class Gate:
             await send(message)
 
         try:
-            if not self.testing:
+            startup = getattr(self.service.state, "startup_token", None)
+            if startup is not None:
+                require(
+                    scope["method"] == "GET"
+                    and scope["path"]
+                    in {"/v1/models", "/v1/harness/capabilities", "/v1/harness/dashboard", "/dashboard"}
+                    and headers.get("x-harness-startup") == startup,
+                    503,
+                    "starting",
+                    "Harness API is starting or stopping.",
+                )
+            public = scope.get("harness.public", False)
+            if not self.testing and not public:
                 require(scope["scheme"] == "https", 400, "tls_required", "HTTPS required.")
                 require(
                     headers.get("host", "").removesuffix(":" + str(server.port)) in server.trusted_hosts,
@@ -65,12 +78,18 @@ class Gate:
                     "invalid_host",
                     "Untrusted host.",
                 )
-                require("origin" not in headers, 403, "browser_denied", "Use the authenticated backend.")
+
             peer = (scope.get("client") or ["unknown"])[0]
             certificate = scope.get("client_cert_sha256")
+            if public:
+                peer = certificate
             if server.access == "internet":
                 require(certificate, 401, "client_certificate", "Enrolled certificate required.")
-            who = svc.auth.verify(headers.getlist("authorization"), peer, certificate)
+            browser, who = (
+                (False, None) if public else self.service.state.pairing.authenticate(scope, headers)
+            )
+            if not browser:
+                who = svc.auth.verify(headers.getlist("authorization"), peer, certificate)
             scope.setdefault("state", {})["who"] = who
             for name in (
                 "idempotency-key",
@@ -112,10 +131,21 @@ class Gate:
                 )
 
 
-async def maintenance(runs):
+async def maintenance(runs, monitor):
+    next_scan = 0
     while True:
         await asyncio.sleep(1)
         db = runs.db
+        if db.clock.mono() >= next_scan:
+            monitor.observe()
+            next_scan = db.clock.mono() + 2
+        for cid, lease in list(runs.sessions.live.items()):
+            if lease.state == "idle" and not lease.driver.healthy:
+                async with runs.sessions.locks[cid]:
+                    if runs.sessions.live.get(cid) is lease and lease.state == "idle":
+                        await runs.sessions.stop_locked(
+                            cid, "unhealthy", keep_deadline=runs.sessions.protected(cid)
+                        )
         for row in db.sql("SELECT data FROM runs WHERE status IN ('queued','running')").fetchall():
             import json
 
@@ -144,7 +174,7 @@ async def maintenance(runs):
                     runs.files.delete_conversation(db.conv(cid))
 
 
-def create_app(settings, *, simulation=False, testing=False, clock=None):
+def create_app(settings, *, simulation=False, testing=False, clock=None, enrollment=None):
     cfg = configure(settings) if simulation else settings
     if cfg.server.access == "internet" and (not cfg.server.client_ca or simulation or testing):
         raise ValueError("Internet mode requires mutual TLS and a qualified live deployment.")
@@ -164,7 +194,10 @@ def create_app(settings, *, simulation=False, testing=False, clock=None):
             svc.reconcile()
             app.state.runs = svc
             app.state.subscribers = {}
-            watcher = asyncio.create_task(maintenance(svc))
+            app.state.pairing = dashboard.Pairing(svc, enrollment)
+            app.state.monitor = Monitor(svc)
+            app.state.monitor.observe()
+            watcher = asyncio.create_task(maintenance(svc, app.state.monitor))
             try:
                 yield
             finally:
@@ -192,6 +225,7 @@ def create_app(settings, *, simulation=False, testing=False, clock=None):
     async def http_error(request: Request, e):
         return error(Fault(e.status_code, "http_error", "Request rejected."))
 
+    app.include_router(dashboard.router)
     app.include_router(inference.router, prefix="/v1")
     app.include_router(resources.router, prefix="/v1")
     return app
