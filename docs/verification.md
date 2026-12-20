@@ -1,15 +1,15 @@
 # Verification report
 
-The primary live command is `.\start.ps1` in PowerShell from the project root. It uses one short Codex request per launch. See [setup and troubleshooting](operations.md#start-the-app).
+From the project root run `.\start.ps1` in Windows PowerShell or `./start.sh` in WSL 2. Each new API session uses one short Codex request. See [setup and troubleshooting](operations.md#start-the-app).
 
 This is an evaluation build. No live provider or operating-system isolation claim follows from an offline result.
 
 | Check | Result in this workspace |
 | --- | --- |
 | WSL 2 profile detection and configuration | Detected Linux 6.18.33.2-microsoft-standard-WSL2 with Python 3.14.4. Example live discovery correctly advertised zero qualified routes |
-| Offline contract suite | 144 tests passed, including authorization, revocation, idle expiry, pairing, terminal rendering, CLI reuse, context recovery, mismatched completions and goal verification |
+| Offline contract suite | 152 tests passed, including concurrent startup, authorization, revocation, idle expiry, pairing, terminal rendering, CLI reuse, context recovery, mismatched completions and goal verification |
 | Official Python SDK | Passed in-process with OpenAI Python 3.6.0, ASGI transport and fixture harnesses. Includes alias lookup, Chat, Responses, streaming, Conversations, uploads and image decoding |
-| Combined launcher | Passed offline tests with a simulated Codex controller, real in-memory TLS and headless Textual. Covered exact replies, timeout, credential and certificate failures, startup gating, authenticated requests, Q, Ctrl+C, hangup, a dashboard crash, cleanup and immediate restart. Windows interop and live sockets are blocked here. The Windows and live Codex checks remain outstanding. |
+| Combined launcher | Passed offline tests with a simulated Codex controller, real in-memory TLS and headless Textual. Covered exact replies, timeout, credential and certificate failures, startup gating, authenticated requests, Q, Ctrl+C, hangup, a dashboard crash, cleanup and immediate restart. [Shell tests](../tests/test_launch_shell.py) verified argument forwarding in a Linux PTY with systemd stubbed. Attached dashboard tests covered one provider check, independent detach and exit when the owner stops. Windows interop, the systemd user bus and live sockets are blocked here. The Windows and live Codex checks remain outstanding. |
 | Interactive Codex CLI | Real Linux PTY input and cleanup passed with a local test process. A simulated controller exercised the real gateway, driver, hooks protocol, progress, session restoration, questions and images. The installed Codex 0.179.0 CLI was inspected. A live account, settings, hook delivery and isolated CLI execution remain unverified |
 | Deferred transports | App Server, Claude Code and Antigravity are excluded from live discovery. Their legacy transcript tests remain offline |
 | In-memory mutual TLS | Passed with real TLS handshakes and Uvicorn HTTP parsing. Missing certificates, unrelated keys, missing keys and spoofed certificate headers were rejected |
@@ -61,6 +61,8 @@ To exercise the single-screen browser layout on a socket-capable host, install `
 ## Windows launcher acceptance
 
 On the qualified Windows host with the default WSL storage layout, trust the localhost certificate in Windows and start with no other server running. In PowerShell run `.\scripts\wsl-acceptance.ps1 -Launcher`. This calls `.\start.ps1 -NewWindow`, uses one real Codex request and waits for the dashboard's first render. The check verifies the browser page and locality endpoint from Windows. Follow its prompt to quit the terminal and confirm that the Linux port and database lock are released.
+
+For a two-terminal check, start `./start.sh` in WSL. Once ready, run `.\start.ps1` in PowerShell using the same distribution, user and installation. Verify that the second dashboard shows **Attached**, with no second live test or port conflict. Press Q there and check the browser dashboard remains reachable. Reattach, quit the first terminal and verify both views exit and the listener closes. Repeat with PowerShell starting first.
 
 Repeat with the window close button. Check that unrelated Codex terminals remain open, the temporary launch unit exits, an owned relay socket disappears and a fresh `.\start.ps1` succeeds. Check pairing from a private VPN device and confirm the trusted local bookmark stays read-only. The offline Windows workflow checks launcher argument handling separately without calling WSL.
 

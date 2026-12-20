@@ -1,6 +1,6 @@
 # Trust boundaries and live qualification
 
-For everyday use run `.\start.ps1` in PowerShell from the project root. It manages the relay and runs one short live check on each start. The independent qualification steps below establish the evidence required for [that launch](operations.md#start-the-app).
+For everyday use run `.\start.ps1` in Windows PowerShell or `./start.sh` in WSL 2 from the project root. The launcher manages the relay and runs one short live check per API session. The independent qualification steps below establish the evidence required for [that launch](operations.md#start-the-app).
 
 The private administrator controls installation, account entitlement, the launcher, credential profiles and the qualification reports. All project content, network responses, vendor protocol data, model requests and client-supplied filenames are untrusted. Never give a tool process a gateway key or the provider login.
 
@@ -76,7 +76,7 @@ If qualified for resume, the driver tries `codex resume <uuid>` on a compatible 
 
 ### Guided live checks
 
-Run `.\start.ps1` and select `auto` on first setup or use `.\start.ps1 -Qualify` after changes. Install a native Linux Codex executable and use a separate WSL profile outside your project and data root. Keep the profile at 0700 and its file-backed `auth.json` at 0600. Check the displayed binary and launcher hashes and confirm the account permits this automation. If prompted, sign in through the official CLI using the dedicated `CODEX_HOME` shown by the wizard. Never copy credentials into the checkout.
+Select `auto` on first setup. After changes, stop the app and use `.\start.ps1 -Qualify` or `./start.sh --qualify`. Install a native Linux Codex executable and use a separate WSL profile outside your project and data root. Keep the profile at 0700 and its file-backed `auth.json` at 0600. Check the displayed binary and launcher hashes and confirm the account permits this automation. If prompted, sign in through the official CLI using the dedicated `CODEX_HOME` shown by the wizard. Never copy credentials into the checkout.
 
 Choose each supported model and comma-separated effort list. The first effort is the default. Provide a verified `o200k_base` or `cl100k_base` encoding per model if clients supply token limits. Loading an encoding may require a first download. The launcher keeps its cache in the private installation. Leave the field blank to reject token-limited requests on that model. Enter an image generator identifier only when the account has the built-in image tool. The gateway can confirm a correlated output file but cannot independently confirm an undisclosed upstream generator ID.
 
@@ -111,7 +111,7 @@ harness-admin probe-cli --live --model '<qualified-model>' --effort medium
 harness-admin probe-cli --live --image
 ```
 
-6. After reviewing evidence for each route, record the verified features and live result in its private report. Run `harness-admin doctor`. For a normal live start, close the manual relay from qualification and run `.\start.ps1` in PowerShell. Run the [client smoke tests](verification.md#live-smoke-test) against the private listener. A changed executable, launcher or report invalidates discovery until requalification and restart.
+6. After reviewing evidence for each route, record the verified features and live result in its private report. Run `harness-admin doctor`. For a normal live start, close the manual relay from qualification and run `.\start.ps1` in PowerShell or `./start.sh` in WSL 2. Run the [client smoke tests](verification.md#live-smoke-test) against the private listener. A changed executable, launcher or report invalidates discovery until requalification and restart.
 
 ### Controller and tool isolation
 

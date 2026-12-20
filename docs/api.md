@@ -1,6 +1,6 @@
 # Client and HTTP guide
 
-Start the live API and dashboards with `.\start.ps1` from the project root in Windows PowerShell. Wait for the local terminal dashboard before sending requests. Quitting it stops the API. See [startup and device setup](operations.md#start-the-app).
+From the project root, start the live API and dashboards with `.\start.ps1` in Windows PowerShell or `./start.sh` in WSL 2. Wait for the first terminal dashboard before sending requests. Quitting that terminal stops the API. Additional launches attach to the same session. See [startup and device setup](operations.md#start-the-app).
 
 Use an HTTPS base ending in `/v1`. Application requests including discovery, file downloads and event replay require `Authorization: Bearer <HARNESS_API_KEY>`. Browser applications must call a trusted backend. The [built-in dashboard](dashboard.md) supports signed local status reads and paired private management sessions. No API key, provider login or permission belongs in a prompt.
 

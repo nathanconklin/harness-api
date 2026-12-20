@@ -2,21 +2,24 @@
 
 ## Start the app
 
-From the project folder in Windows PowerShell, run this single command.
+From the project folder, run the command for your terminal.
 
-```powershell
-.\start.ps1
-```
+| Terminal | Start the app |
+| --- | --- |
+| Windows PowerShell | `.\start.ps1` |
+| WSL 2 | `./start.sh` |
 
-**The terminal dashboard opens on screen. Press Q, press Ctrl+C or close that terminal to stop the API, web dashboard and workers started by this session.** Closing a browser tab leaves the app running.
+**The first terminal starts the API and both dashboards.** Press **Q**, press Ctrl+C or close that terminal to stop the session and its workers.
+
+**You can use both terminals at once.** Run the other command with the same WSL distribution, Linux user and installation. It opens another dashboard on the running API without sending another Codex prompt. Press **Q** in a dashboard marked **Attached** to close just that view. PowerShell defaults to Ubuntu. WSL uses the current distribution and needs no Windows interop.
 
 - Applications can use [https://localhost:9443/v1](https://localhost:9443/v1) with a device API key. [Connect an application](docs/api.md).
 - Open [https://localhost:9443/dashboard](https://localhost:9443/dashboard) in a browser when you want it. [Local read-only enrollment and remote pairing](docs/dashboard.md) are available. The launcher leaves your browser closed.
-- In Codex in this folder, say **“Please start my app”** or **“Can you start my app?”**. [Project instructions](AGENTS.md) open the same launcher in a visible terminal.
+- In Codex in this folder, say **“Please start my app”** or **“Can you start my app?”**. [Project instructions](AGENTS.md) select the command for the current shell.
 
-**First run** uses Ubuntu on WSL 2 by default. Choose `auto` for guided qualification. Review the native Codex CLI, dedicated login, model, reasoning effort and optional tokenizer. The checks use real provider capacity after you type `test`. Review the evidence and type `approve` to save passing capabilities privately. See [first launch](docs/operations.md#first-launch) for prerequisites, certificate trust and other distributions. Use `.\start.ps1 -Qualify` to repeat the checks after a change.
+**First run** uses a private installation inside WSL 2. Choose `auto` for guided qualification. Review the native Codex CLI, dedicated login, model, reasoning effort and optional tokenizer. The checks use real provider capacity after you type `test`. Review the evidence and type `approve` to save passing capabilities privately. See [first launch](docs/operations.md#first-launch) for prerequisites, certificate trust and other distributions. Stop the session and use `.\start.ps1 -Qualify` or `./start.sh --qualify` to repeat the checks after a change.
 
-**Every launch** sends one small real prompt to Codex. This uses provider capacity. The app waits up to 60 seconds for the exact reply, checks authenticated HTTPS access, and opens for requests when the terminal displays live data. Failure stops the launch. The test leaves no saved conversation.
+**Each new API session** sends one small real prompt to Codex. This uses provider capacity. The app waits up to 60 seconds for the exact reply, checks authenticated HTTPS access, and opens for requests when the terminal displays live data. Failure stops the launch. The test leaves no saved conversation.
 
 ## How it works
 
@@ -68,13 +71,13 @@ harness-client create
 
 ### Monitor harnesses
 
-On a configured Windows and WSL installation, the dashboard runs inside the same HTTPS service. Stop any existing foreground instance before starting it again. For one-time enrollment, run this from the project root in PowerShell.
+On a configured Windows and WSL installation, the dashboard runs inside the same HTTPS service. Stop the live session before one-time enrollment. From the project root, run `bash scripts/dev.sh --enroll-local-browser` in WSL or use the following command in PowerShell.
 
 ```powershell
 .\scripts\dev.ps1 -EnrollLocalBrowser
 ```
 
-Open [https://localhost:9443/dashboard](https://localhost:9443/dashboard) and select **Trust this browser**. Compare the phrase on the page with the one in PowerShell and type `yes` there if they match. The dashboard opens in **Local · Read-only** mode. Bookmark that page. Stop the enrollment process with Ctrl+C. On subsequent live starts use `.\start.ps1`. See the [local setup guide](docs/dashboard.md#trust-a-local-browser) for installation, fixture settings, revocation and troubleshooting.
+Open [https://localhost:9443/dashboard](https://localhost:9443/dashboard) and select **Trust this browser**. Compare the phrase on the page with the one in the enrollment terminal and type `yes` there if they match. The dashboard opens in **Local · Read-only** mode. Bookmark that page. Stop the enrollment process with Ctrl+C. On subsequent live starts use `.\start.ps1` or `./start.sh`. See the [local setup guide](docs/dashboard.md#trust-a-local-browser) for installation, fixture settings, revocation and troubleshooting.
 
 For the terminal view or remote browser pairing, run one of these commands from an authorized client.
 
@@ -89,7 +92,7 @@ Both views show running terminals, work in progress, idle time remaining, paused
 
 ### Use a real Codex CLI
 
-Set up a separate live installation using the [WSL 2 qualification steps](docs/isolation.md#wsl-2-and-linux). Run `harness-admin doctor` to see which routes are available. After qualification, use `.\start.ps1` from Windows PowerShell. For a separately managed server without the terminal dashboard, use `harness-admin serve` with an independently managed relay. Only approved routes appear in discovery. The service never falls back to another provider.
+Set up a separate live installation using the [WSL 2 qualification steps](docs/isolation.md#wsl-2-and-linux). Run `harness-admin doctor` to see which routes are available. After qualification, use `.\start.ps1` in Windows PowerShell or `./start.sh` in WSL 2. For a separately managed server without the terminal dashboard, use `harness-admin serve` with an independently managed relay. Only approved routes appear in discovery. The service never falls back to another provider.
 
 ### Reopen a project from a second device
 

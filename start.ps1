@@ -26,6 +26,10 @@ if ($NewWindow) {
                 Write-Output 'Live Codex passed. Harness API and the dashboard are ready in the new window.'
                 return
             }
+            if (Test-Path -LiteralPath (Join-Path $notice 'attached')) {
+                Write-Output 'Attached to the running Harness API. Q closes only this extra dashboard.'
+                return
+            }
             if (-not $prompted -and (Test-Path -LiteralPath (Join-Path $notice 'setup'))) {
                 Write-Output 'Complete setup in the new window. Keep credentials there.'
                 $prompted = $true
@@ -35,7 +39,7 @@ if ($NewWindow) {
         }
         throw 'Harness API did not become ready. Check the dashboard window for instructions.'
     } finally {
-        foreach ($state in 'ready','setup','failed') {
+        foreach ($state in 'ready','attached','setup','failed') {
             Remove-Item -LiteralPath (Join-Path $notice $state) -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $notice -ErrorAction SilentlyContinue
@@ -44,14 +48,14 @@ if ($NewWindow) {
 
 $notice = $null
 try {
-    $launch = @('--distribution', $Distribution, '--cd', $PSScriptRoot, '--exec', '/bin/bash', './scripts/start.sh')
+    $launch = @('--distribution', $Distribution, '--cd', $PSScriptRoot, '--exec', '/bin/bash', './start.sh')
     if ($Qualify) { $launch += "--qualify" }
     if ($WslRuntimeRoot) { $launch += @('--root', $WslRuntimeRoot) }
     if ($LaunchId -ne [guid]::Empty) {
         $notice = Join-Path ([IO.Path]::GetTempPath()) "harness-$LaunchId.status"
         $launch += @('--notice', $notice)
     }
-    Write-Output "Starting Harness API in WSL 2 ($Distribution). Press Q in the dashboard to stop everything."
+    Write-Output "Opening Harness API in WSL 2 ($Distribution). The first terminal controls shutdown."
     & wsl.exe @launch
     if ($LASTEXITCODE -ne 0) { throw 'Startup or shutdown failed. Review the message above and docs/operations.md.' }
 } catch {

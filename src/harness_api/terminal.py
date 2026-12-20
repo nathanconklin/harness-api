@@ -36,7 +36,7 @@ def elapsed(n):
     return f"{n // 3600:02}:{n // 60 % 60:02}:{n % 60:02}" if n is not None else "—"
 
 
-def render(data, index, dashboard_url=None):
+def render(data, index, dashboard_url=None, *, attached=False):
     text = Text(no_wrap=True, overflow="ellipsis")
     pages = max(1, (data["total"] + data["limit"] - 1) // data["limit"])
     text.append("  HARNESS API   ", style="bold #73e1c9")
@@ -87,9 +87,14 @@ def render(data, index, dashboard_url=None):
     text.append("\n\n  RECENT ACTIVITY\n", style="bold #9baaba")
     for e in data["recent"][:3]:
         text.append(f"  {stamp(e['at'])}    {e['id'][-8:]}    {e['event']}   {e['reason'] or ''}\n")
-    text.append("\n  ↑↓ Select     ←→ Page     q Quit", style="#9baaba")
-    if dashboard_url:
+    text.append("\n  ↑↓ Select     ←→ Page     ", style="#9baaba")
+    if attached:
+        text.append("Attached   q Detach    " + (dashboard_url or ""), style="#73e1c9")
+    elif dashboard_url:
+        text.append("q Quit", style="#9baaba")
         text.append(" and stop API    " + dashboard_url, style="#73e1c9")
+    else:
+        text.append("q Quit", style="#9baaba")
     if data["host_monitoring"] is False:
         text.append("   Host monitoring unavailable", style="yellow")
     return text
@@ -129,10 +134,11 @@ class Dashboard(App):
         ("right", "page(1)", "Next"),
     ] + [(key, f"control('{action}')", action) for key, action in KEYS.items()]
 
-    def __init__(self, api, *, dashboard_url=None, ready=None):
+    def __init__(self, api, *, dashboard_url=None, ready=None, attached=False):
         super().__init__()
         self.api = api
         self.dashboard_url = dashboard_url
+        self.attached = attached
         self.ready = ready
         self.data = None
         self.page = 1
@@ -189,7 +195,7 @@ class Dashboard(App):
             self.busy = False
 
     def paint(self):
-        self.board.update(render(self.data, self.index, self.dashboard_url))
+        self.board.update(render(self.data, self.index, self.dashboard_url, attached=self.attached))
 
     def action_move(self, step):
         if self.data and self.data["data"]:

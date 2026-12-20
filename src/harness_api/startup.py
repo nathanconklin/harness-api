@@ -10,6 +10,8 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import time
+from pathlib import Path
 
 import httpx
 import uvicorn
@@ -19,10 +21,11 @@ from .adapters.probe import startup_check
 from .app import create_app
 from .cli import server_options
 from .common import Fault, require
-from .config import CODEX, profile
+from .config import CODEX, load_config, profile
 from .platforms.relay import credential_profile, provider_relay
 from .services.local_dashboard import local_origin
-from .startup_setup import QUALIFY, configure, dashboard_key, notify
+from .startup_setup import QUALIFY, configure, dashboard_key, notify, private_dir, saved_key
+from .storage import atomic
 from .terminal import Dashboard
 
 
@@ -42,7 +45,7 @@ def reserve(server):
         yield listener
 
 
-def local_client(server, key, tls, startup_token):
+def local_client(server, key, tls, startup_token=None):
     # Connect directly to the reserved address, even on dual-stack machines.
     # Use localhost for certificate verification and the HTTP Host header.
     async def set_sni(request):
@@ -54,7 +57,7 @@ def local_client(server, key, tls, startup_token):
         headers={
             "Host": local_origin(server).removeprefix("https://"),
             "Authorization": "Bearer " + key,
-            "X-Harness-Startup": startup_token,
+            **({"X-Harness-Startup": startup_token} if startup_token else {}),
         },
         event_hooks={"request": [set_sni]},
         verify=tls,
@@ -119,16 +122,21 @@ async def until_exit(work, watch, failure=None):
 
 
 async def terminal(app, api, url):
+    """Only the owner can open the startup gate. An attached terminal is a normal API client."""
     await discover(api)
     async with asyncio.timeout(15) as deadline:
 
         def ready():
             deadline.reschedule(None)
-            del api.headers["X-Harness-Startup"]
-            app.state.startup_token = None
-            notify("ready")
+            if app is None:
+                notify("attached")
+            else:
+                del api.headers["X-Harness-Startup"]
+                app.state.startup_token = None
+                atomic(app.state.launcher_pid, str(os.getpid()).encode())
+                notify("ready")
 
-        board = Dashboard(api, dashboard_url=url, ready=ready)
+        board = Dashboard(api, dashboard_url=url, ready=ready, attached=app is None)
         await board.run_async()
         require(
             not deadline.expired(),
@@ -137,6 +145,22 @@ async def terminal(app, api, url):
             "The terminal did not display live data in time.",
         )
         require(board.return_code in (None, 0), 503, "terminal_failed", "Dashboard exited unexpectedly.")
+
+
+async def attach(cfg, key_path):
+    """Connect to the owner's authenticated loopback API without starting any workers."""
+    server = cfg.server
+    require(
+        server.access != "internet" and "localhost" in server.trusted_hosts,
+        400,
+        "private_only",
+        "Use the private localhost listener for this dashboard.",
+    )
+    key = saved_key(server, key_path)
+    require(key, 401, "missing_key", "The local dashboard key is unavailable. Check the first terminal.")
+    tls = ssl.create_default_context(cafile=os.environ.get("HARNESS_CA") or server.dashboard_ca)
+    async with local_client(server, key, tls) as api:
+        await terminal(None, api, local_origin(server) + "/dashboard")
 
 
 async def serve_session(app, server, listener, tls, key, effective, public=None):
@@ -188,6 +212,8 @@ async def lifetime(cfg, key_path):
         # Keep the relay alive through worker shutdown. Acquire the database lock
         # before touching any relay socket or spending provider capacity.
         async with contextlib.AsyncExitStack() as resources, app.router.lifespan_context(app):
+            app.state.launcher_pid = key_path.with_name("launcher.pid")
+            resources.callback(app.state.launcher_pid.unlink, missing_ok=True)
             svc = app.state.runs
             registry = svc.router.registry
             require(
@@ -215,21 +241,81 @@ async def lifetime(cfg, key_path):
                 await until_exit(work, relay.wait(), "The Codex provider relay stopped unexpectedly.")
 
 
-async def supervise(cfg, key_path):
+async def supervise(cfg, key_path, *, owner_pid=None):
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     with contextlib.ExitStack() as stack:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             loop.add_signal_handler(sig, stop.set)
             stack.callback(loop.remove_signal_handler, sig)
-        # systemd-run owns the Windows-facing PTY. Also stop if the forwarder
-        # vanishes without delivering a hangup to the inner terminal.
-        if pid := os.environ.get("HARNESS_LAUNCHER_PID"):
+        # Watch the terminal forwarder in either shell. An extra dashboard also
+        # belongs to this exact owner process, even if the API restarts quickly.
+        for pid in filter(None, (os.environ.get("HARNESS_LAUNCHER_PID"), owner_pid)):
             fd = os.pidfd_open(int(pid))
             stack.callback(os.close, fd)
             loop.add_reader(fd, stop.set)
             stack.callback(loop.remove_reader, fd)
-        await until_exit(lifetime(cfg, key_path), stop.wait())
+        work = attach(cfg, key_path) if owner_pid else lifetime(cfg, key_path)
+        await until_exit(work, stop.wait())
+
+
+def claim_installation(fd, marker):
+    """Hold the installation lock through shutdown, or wait for its owner's first render."""
+    import fcntl
+
+    def acquired():
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    if acquired():
+        marker.unlink(missing_ok=True)
+        return None
+    require(
+        os.getenv("HARNESS_QUALIFY") != "1",
+        409,
+        "already_running",
+        "Stop Harness API in the first terminal before requalifying.",
+    )
+    if not marker.is_file():
+        print("Waiting for the first dashboard. Complete any setup in its terminal.", flush=True)
+    deadline = time.monotonic() + 120
+    while not marker.is_file():
+        require(
+            time.monotonic() < deadline,
+            503,
+            "owner_starting",
+            "Wait for the first dashboard to open, then retry.",
+        )
+        time.sleep(0.25)
+        if acquired():
+            raise Fault(503, "owner_stopped", "The first launcher stopped. Check its terminal.")
+    owner = int(marker.read_text())
+    require(owner > 0, 503, "owner_stopped", "Restart the first launcher.")
+    return owner
+
+
+def launch(config_path):
+    path = Path(config_path).expanduser().resolve()
+    private = path.parent / "private"
+    private_dir(path.parent)
+    private_dir(private)
+    fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        owner = claim_installation(fd, private / "launcher.pid")
+        if owner is not None:
+            print("Attaching to Harness API. Q closes only this dashboard.", flush=True)
+            asyncio.run(supervise(load_config(path), private / "dashboard.key", owner_pid=owner))
+            print("Extra dashboard closed.")
+            return
+        print("Checking the WSL installation, TLS, login and live qualification…", flush=True)
+        cfg, key_path = configure(path)
+        asyncio.run(supervise(cfg, key_path))
+        print("Harness API and both dashboards stopped.")
+    finally:
+        os.close(fd)
 
 
 def start(config_path):
@@ -237,17 +323,15 @@ def start(config_path):
         profile() == "wsl2" and sys.stdin.isatty() and sys.stdout.isatty(),
         400,
         "terminal_required",
-        "Run .\\start.ps1 from a private, interactive Windows terminal with WSL 2.",
+        "Run ./start.sh in an interactive WSL 2 terminal or .\\start.ps1 in Windows PowerShell.",
     )
-    print("Checking the WSL installation, TLS, login and live qualification…", flush=True)
     try:
-        cfg, key_path = configure(config_path)
-        asyncio.run(supervise(cfg, key_path))
+        launch(config_path)
     except (KeyboardInterrupt, EOFError):
         raise SystemExit("Startup cancelled.") from None
     except Fault as exc:
         raise SystemExit(
-            f"{exc.message} ({exc.code}) See docs/operations.md and retry .\\start.ps1."
+            f"{exc.message} ({exc.code}) See docs/operations.md and retry ./start.sh or .\\start.ps1."
         ) from None
     except (ssl.SSLError, httpx.HTTPError, TimeoutError):
         raise SystemExit(
@@ -267,4 +351,3 @@ def start(config_path):
         raise SystemExit(
             f"Cannot start. Check {config_path}, private paths, isolation and the supervisor lock. See docs/operations.md."
         ) from None
-    print("Harness API and both dashboards stopped.")

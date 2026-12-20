@@ -13,9 +13,9 @@ function wsl.exe {
     $capture.forwarded = @($args)
     $global:LASTEXITCODE = 0
 }
-& $entry -Distribution 'Test Distro' -WslRuntimeRoot '/home/test user/private'
-$expected = @('--distribution','Test Distro','--cd',$root,'--exec','/bin/bash','./scripts/start.sh',
-    '--root','/home/test user/private')
+& $entry -Distribution 'Test Distro' -WslRuntimeRoot '/home/test user/private' -Qualify
+$expected = @('--distribution','Test Distro','--cd',$root,'--exec','/bin/bash','./start.sh',
+    '--qualify','--root','/home/test user/private')
 if (($capture.forwarded -join '|') -ne ($expected -join '|')) { throw 'Unexpected WSL startup arguments.' }
 
 function Start-Process {
@@ -24,9 +24,13 @@ function Start-Process {
         throw 'Expected a new PowerShell dashboard window.'
     }
     $capture.notice = Join-Path ([IO.Path]::GetTempPath()) "harness-$($Matches[1]).status"
-    [IO.File]::WriteAllText((Join-Path $capture.notice 'ready'), '')
+    [IO.File]::WriteAllText((Join-Path $capture.notice $capture.state), '')
     return [pscustomobject]@{ HasExited = $false }
 }
 function Start-Sleep { throw 'Launcher did not recognize the readiness marker.' }
-& $entry -NewWindow
-if (Test-Path -LiteralPath $capture.notice) { throw 'Launch status directory was left behind.' }
+foreach ($state in 'ready','attached') {
+    $capture.state = $state
+    $result = & $entry -NewWindow
+    if (($state -eq 'attached') -ne ($result -match '^Attached')) { throw 'Unexpected dashboard mode.' }
+    if (Test-Path -LiteralPath $capture.notice) { throw 'Launch status directory was left behind.' }
+}

@@ -131,7 +131,9 @@ class Registry:
             if not value or type(report.get(name)) is not type(value) or report.get(name) != value:
                 raise ValueError("Repeat live and isolation qualification.")
         if "environment" in report and report["environment"] != qualification_identity(cfg):
-            raise ValueError("Isolation or model settings changed. Run .\\start.ps1 -Qualify.")
+            raise ValueError(
+                "Isolation or model settings changed. Run ./start.sh --qualify or .\\start.ps1 -Qualify."
+            )
         features = report["features"]
         if not isinstance(features, list) or not all(isinstance(x, str) for x in features):
             raise ValueError("Missing capability report.")

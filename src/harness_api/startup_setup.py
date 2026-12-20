@@ -20,7 +20,7 @@ from .security import init_secret
 from .services.local_dashboard import local_origin
 from .storage import atomic
 
-QUALIFY = "Follow docs/isolation.md (WSL 2 qualification), then run .\\start.ps1 again."
+QUALIFY = "Follow the qualification steps in docs/isolation.md, then run ./start.sh in WSL 2 or .\\start.ps1 in PowerShell."
 
 
 def notify(state):
@@ -180,7 +180,12 @@ def configure(path):
     private = base / "private"
     private_dir(base)
     private_dir(private)
-    require(path.is_file(), 400, "no_config", "Run .\\start.ps1 from the project root to bootstrap WSL.")
+    require(
+        path.is_file(),
+        400,
+        "no_config",
+        "Run ./start.sh in WSL 2 or .\\start.ps1 in PowerShell from the project root.",
+    )
     cfg = load_config(path)
     require(
         not private.is_relative_to(cfg.data_root),
@@ -204,7 +209,7 @@ def configure(path):
             mode is None or mode == ("live",),
             400,
             "fixture_database",
-            "Choose a separate live installation with -WslRuntimeRoot. This database uses the fixture.",
+            "Choose a separate live installation with --root or -WslRuntimeRoot. This database uses the fixture.",
         )
         require(
             cfg.verifier_secret.is_file(),
@@ -243,8 +248,8 @@ def check_key(svc, key):
     return svc.router.settings(who, {"model": CODEX}, "chat")["effective"]
 
 
-def dashboard_key(svc, path):
-    existing = svc.db.sql("SELECT 1 FROM owners").fetchone()
+def saved_key(server, path, *, allow_keyring=True):
+    """Read a local dashboard credential without opening or changing the database."""
     key = os.environ.get("HARNESS_API_KEY")
     if not key and path.exists():
         info = path.lstat()
@@ -258,16 +263,22 @@ def dashboard_key(svc, path):
             "Protect private/dashboard.key with mode 0600.",
         )
         key = path.read_text().strip()
-    if existing and not key:
+    if not key and allow_keyring:
         try:
             import keyring
         except ImportError:
             pass
         else:
             try:
-                key = keyring.get_password("Harness API", local_origin(svc.cfg.server) + "/v1")
+                key = keyring.get_password("Harness API", local_origin(server) + "/v1")
             except keyring.errors.KeyringError:
                 pass
+    return key
+
+
+def dashboard_key(svc, path):
+    existing = svc.db.sql("SELECT 1 FROM owners").fetchone()
+    key = saved_key(svc.cfg.server, path, allow_keyring=bool(existing))
     if key:
         return key, check_key(svc, key)
     if existing:

@@ -241,7 +241,7 @@ def serve(cfg, simulation, enroll_local_browser=False):
         cfg.server.access != "internet" and not cfg.internet.enabled,
         400,
         "launcher_required",
-        "Use the reviewed internet section with .\\start.ps1 and a private server.access.",
+        "Use the reviewed internet section with ./start.sh or .\\start.ps1 and a private server.access.",
     )
     options = server_options(cfg)
     s = cfg.server

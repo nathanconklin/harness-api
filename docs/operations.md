@@ -2,13 +2,24 @@
 
 ## Start the app
 
-Run `.\start.ps1` in Windows PowerShell at the repository root. The terminal dashboard owns the session. Press **Q**, Ctrl+C or close that terminal to stop the HTTPS API, browser dashboard and owned workers. Allow active work to finish first when possible. Interrupted work may require review. Existing independent terminals and relays remain under their own owners.
+Open an interactive terminal in the repository root. Both commands launch the same foreground app inside WSL 2. The browser dashboard is served over HTTPS and you can open it whenever you like.
 
-Use `-Distribution` to select another WSL 2 distribution or `-WslRuntimeRoot` for an absolute private Linux installation directory. Defaults are Ubuntu and `~/.local/share/harness-api`. The optional `-NewWindow` switch lets Codex open a visible PowerShell window and report readiness after the first live dashboard render. No persistent service or web browser starts automatically.
+| Task | Windows PowerShell | WSL 2 |
+| --- | --- | --- |
+| Start or attach | `.\start.ps1` | `./start.sh` |
+| Choose a distribution | `.\start.ps1 -Distribution Ubuntu` | Open that distribution and run `./start.sh` |
+| Choose a private installation | `.\start.ps1 -WslRuntimeRoot /home/alex/harness` | `./start.sh --root /home/alex/harness` |
+| Repeat guided checks with the app stopped | `.\start.ps1 -Qualify` | `./start.sh --qualify` |
+
+PowerShell uses Ubuntu by default and supports `-NewWindow` to open a separate dashboard window. WSL uses the current distribution directly. The default installation is `~/.local/share/harness-api` in the Linux user's home. In WSL, `--root` overrides `HARNESS_HOME`. Choose the same distribution, user and absolute Linux path in both shells to share setup, credentials and a running session.
+
+**The first dashboard controls shutdown.** Press **Q**, Ctrl+C or close that terminal to stop the HTTPS API, browser dashboard, attached terminals and owned workers. Allow active work to finish first when possible. Interrupted work may require review. Independent clients and relays remain under their own owners.
+
+**Another launch attaches to that session.** It waits up to two minutes for the first dashboard, then uses the local device key and verified HTTPS to read live data. It runs no extra provider test. Press **Q** in an **Attached** dashboard to detach. If setup takes longer, finish it in the first terminal and retry the second command.
 
 ### First launch
 
-1. In WSL 2, provide Python 3.12+ with venv, bubblewrap, an active systemd user manager and delegated cgroup v2 controllers. The launcher uses a temporary foreground unit with `DelegateSubgroup=harness-supervisor`. Check `systemctl --user status` and the [isolation prerequisites](isolation.md#wsl-2-and-linux) if delegation fails.
+1. In WSL 2, provide Python 3.12+ with venv, bubblewrap, `flock` from util-linux, an active systemd user manager and delegated cgroup v2 controllers. The launcher uses a temporary foreground unit with `DelegateSubgroup=harness-supervisor`. Check `systemctl --user status` and the [isolation prerequisites](isolation.md#wsl-2-and-linux) if delegation fails.
 2. Run the launch command. It installs missing launcher components and creates private configuration in the selected Linux base. A generated template is completed interactively. An existing configured installation keeps its settings. Keep the base and its private subdirectory owned by your WSL user with permissions 0700.
 3. Supply the WSL paths to a certificate for localhost, its private key and optionally the issuing CA bundle. Alternatively, press Enter to generate a one-year, local-only certificate. The terminal trusts the generated `private/localhost.pem` via `server.dashboard_ca`. For browser or SDK access, explicitly trust that public certificate in the client or use a certificate from an issuer your clients already trust. Never distribute `localhost.key` or disable certificate verification. A private VPN needs its own matching DNS name and certificate.
 4. Choose `auto` at the qualification prompt. Follow [guided live checks](isolation.md#guided-live-checks). You can also supply an existing reviewed text report and select one of its verified model and effort pairs. Guided setup can qualify multiple pairs, input images and the optional image route. If login is missing, use the command shown to sign in privately in WSL, then repeat the launcher. No credentials belong in this repository.
@@ -20,9 +31,11 @@ A startup test runs a single isolated text turn without project tools, using the
 
 | Symptom | Action |
 | --- | --- |
-| Port or supervisor in use | Stop the owning instance normally. Do not remove the lock file. |
+| PowerShell unavailable from WSL | In the checkout, run `./start.sh` directly. If executable permissions were lost, use `bash ./start.sh`. |
+| Cannot connect to the user bus | Check `systemctl --user status` in an interactive WSL 2 terminal with systemd enabled. A restricted terminal may deny access to the bus. |
+| Port or supervisor in use | Check the WSL distribution, Linux user and installation path. Stop a conflicting server normally. Do not remove the lock file. |
 | Login, isolation, qualification or relay failure | Check the dedicated profile, pins and report with `harness-admin doctor`. Confirm the user manager and provider connection work. A private relay already running for that profile is reused. |
-| Missing, late or wrong reply | Check the account, model, network and quota. Retry with `.\start.ps1` after fixing the cause. There is no automatic retry or fixture fallback. |
+| Missing, late or wrong reply | Check the account, model, network and quota. Retry with `.\start.ps1` or `./start.sh` after fixing the cause. There is no automatic retry or fixture fallback. |
 | Local TLS or key failure | Verify the certificate covers localhost and the CA bundle is correct. Replace expired or revoked device credentials using the CLI. Move a stale dashboard key out of the private directory to prompt again. Restore a lost verifier from backup. |
 | App updated in the checkout | Stop the session and rerun the [bootstrap](#host-layout) for the same base to update an installed package. |
 
@@ -78,7 +91,7 @@ For Windows clients set `$env:HARNESS_BASE_URL = 'https://localhost:9443/v1'` an
 
 ## Optional public API
 
-Leave `internet.enabled` false until the real host, trust chain, firewall and isolation have passed review. Enabling this setting makes both listeners part of `.\start.ps1`. Invalid public configuration stops the whole startup before the routine live prompt. The public listener serves authenticated API traffic only. Both dashboards, enrollment and pairing remain on the private listener. There is no public key issuance or login endpoint.
+Leave `internet.enabled` false until the real host, trust chain, firewall and isolation have passed review. Enabling this setting makes both listeners part of the same session started by `.\start.ps1` or `./start.sh`. Invalid public configuration stops the whole startup before the routine live prompt. The public listener serves authenticated API traffic only. Both dashboards, enrollment and pairing remain on the private listener. There is no public key issuance or login endpoint.
 
 1. Use a separate DNS name and server certificate with that exact DNS SAN. Keep the matching key in native private storage with mode 0600. Use one dedicated device CA and its current signed PEM certificate revocation list (CRL), including when the list is empty. Give each device its own client certificate and private key. Record the lowercase SHA-256 fingerprint of the certificate's DER bytes. Use `harness-admin key issue` with `--certificate-sha256`, an appropriate policy and an expiry.
 2. Review the live qualification evidence, account permission for this use, isolation and network restrictions independently. Only after approval set `internet_permitted` to `true` in each allowed route's private report while the service is stopped. Every advertised live route must pass. Guided requalification resets this field to false.

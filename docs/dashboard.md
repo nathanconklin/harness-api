@@ -1,8 +1,8 @@
 # Harness dashboard
 
-Start both dashboards and the live API with **`.\start.ps1`** in PowerShell from the repository root. [First-run instructions](operations.md#start-the-app) cover setup. The terminal opens on screen. Press **Q**, Ctrl+C or close that terminal to stop the app. Visit [the web dashboard](https://localhost:9443/dashboard) separately. Closing a browser tab or a separately attached `harness-client dashboard` leaves the app running.
+From the repository root, start both dashboards and the live API with **`.\start.ps1`** in Windows PowerShell or **`./start.sh`** in WSL 2. [First-run instructions](operations.md#start-the-app) cover setup. The first terminal shows **q Quit and stop API**. Press **Q**, Ctrl+C or close that terminal to stop the app. Run either launcher again with the same WSL installation to open an **Attached** view. Its **q Detach** command closes only that view. Visit [the web dashboard](https://localhost:9443/dashboard) separately. Closing a browser tab or a separately attached `harness-client dashboard` leaves the app running.
 
-The browser and terminal clients read the same owner-scoped snapshot every two seconds. Opening, paging or refreshing either view leaves the 1,800-second idle timer unchanged. Use the private listener for the dashboard, local enrollment and all remote pairing. The [optional public listener](operations.md#optional-public-api) rejects dashboard and pairing requests. Quitting the launcher terminal closes both listeners.
+The browser and terminal clients read the same owner-scoped snapshot every two seconds. Opening, paging or refreshing either view leaves the 1,800-second idle timer unchanged. Use the private listener for the dashboard, local enrollment and all remote pairing. The [optional public listener](operations.md#optional-public-api) rejects dashboard and pairing requests. Quitting the first terminal closes both listeners.
 
 ## Trust a local browser
 
@@ -16,18 +16,16 @@ The Windows browser and remote clients use the same Harness API process, HTTPS l
 
 ### One-time enrollment
 
+In WSL run `bash scripts/dev.sh --enroll-local-browser`. In Windows PowerShell run the following command.
+
 ```powershell
 .\scripts\dev.ps1 -EnrollLocalBrowser
 ```
 
 1. If prompted, select the account and device key whose visibility the local browser should inherit. Only active private keys with `dashboard:read` and `conversations:read` are eligible. The terminal lists public IDs. Keep the API key out of the browser.
 2. Within five minutes, open [https://localhost:9443/dashboard](https://localhost:9443/dashboard) in the browser profile you use on this PC. Use your configured port if different. Sign out of a paired session first if one is active.
-3. Click **Trust this browser**. Confirm the two words and six characters match the phrase shown in the PowerShell window. Type `yes` in that window within two minutes only if they match. Press Enter to decline. A single approval attempt closes enrollment. Restart with the flag to try again or enroll another browser.
-4. Bookmark the page and stop enrollment with Ctrl+C. Use the primary command for subsequent live starts.
-
-```powershell
-.\start.ps1
-```
+3. Click **Trust this browser**. Confirm the two words and six characters match the phrase shown in the enrollment terminal. Type `yes` in that window within two minutes only if they match. Press Enter to decline. A single approval attempt closes enrollment. Restart with the flag to try again or enroll another browser.
+4. Bookmark the page and stop enrollment with Ctrl+C. Use `.\start.ps1` or `./start.sh` for subsequent live starts.
 
 The advanced server-only enrollment command inside WSL is `harness-admin serve --enroll-local-browser`. **Disconnect** clears this tab. Reopening the bookmark signs the browser in again. Clearing the site's IndexedDB, changing browser profiles or changing origins requires fresh enrollment.
 

@@ -3,9 +3,11 @@
 import asyncio
 import contextlib
 import json
+import os
 import re
 import signal
 import ssl
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +27,7 @@ from harness_api.common import Clock, Fault
 from harness_api.config import CODEX, Harness, Model
 from harness_api.platforms import relay
 from harness_api.storage import Store
+from harness_api.terminal import render
 
 
 @pytest.fixture
@@ -192,7 +195,7 @@ def session(live, monkeypatch):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", request)
 
     def notice(status):
-        assert status == "ready" and live.app.state.startup_token is None
+        assert status in ("ready", "attached") and live.app.state.startup_token is None
         events.append(status)
         live.ready.set()
 
@@ -204,6 +207,8 @@ def session(live, monkeypatch):
                 await asyncio.wait_for(live.ready.wait(), 3)
                 assert self.data is not None
                 assert "X-Harness-Startup" not in self.api.headers
+                if self.attached:
+                    assert "q Detach" in render(self.data, 0, self.dashboard_url, attached=True).plain
                 assert (await self.api.get("models")).status_code == 200
                 if live.exit == "failure":
                     raise RuntimeError("terminal crashed")
@@ -244,6 +249,99 @@ def test_terminal_owns_server_and_immediate_restart(session, key):
         with contextlib.closing(Store(session.cfg, Clock(), supervisor=True)) as db:
             assert db.sql("SELECT count(*) FROM conversations").fetchone()[0] == 0
     assert len(session.channels) == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL dashboard credential")
+def test_attached_dashboard_reuses_ready_server_and_detaches(session, monkeypatch):
+    marker = session.key_path.with_name("launcher.pid")
+
+    class OwnerAndViewer(startup.Dashboard):
+        async def run_async(self):
+            if self.attached:
+                return await super().run_async()
+            self.ready()
+            assert marker.read_text() == str(os.getpid())
+            session.ready.clear()
+            startup.atomic(session.key_path, os.environ["HARNESS_API_KEY"].encode())
+            monkeypatch.delenv("HARNESS_API_KEY")
+            session.key_path.chmod(0o644)
+            with pytest.raises(Fault, match="0600"):
+                await startup.attach(session.cfg, session.key_path)
+            session.key_path.chmod(0o600)
+            await startup.attach(session.cfg, session.key_path)
+            assert marker.is_file()
+            assert not session.app.state.runs.shutting_down
+            assert (await self.api.get("models")).status_code == 200
+
+    monkeypatch.setattr(startup, "Dashboard", OwnerAndViewer)
+    asyncio.run(startup.lifetime(session.cfg, session.key_path))
+    assert session.events == ["relay", "listening", "ready", "attached", "closed", "reaped"]
+    assert not marker.exists()
+    assert len(session.channels) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL installation lock")
+def test_launch_elects_one_owner_before_setup(tmp_path, monkeypatch):
+    import fcntl
+
+    path = tmp_path / "harness.yaml"
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    key = private / "dashboard.key"
+    marker = private / "launcher.pid"
+    marker.write_text("123")
+    configure = Mock(return_value=("owner", key))
+    supervise = AsyncMock()
+    monkeypatch.setattr(startup, "configure", configure)
+    monkeypatch.setattr(startup, "load_config", lambda path: "viewer")
+    monkeypatch.setattr(startup, "supervise", supervise)
+    monkeypatch.delenv("HARNESS_QUALIFY", raising=False)
+    startup.launch(path)
+    supervise.assert_awaited_once_with("owner", key)
+    assert not marker.exists()
+    fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setenv("HARNESS_QUALIFY", "1")
+        with pytest.raises(Fault, match="before requalifying"):
+            startup.launch(path)
+        monkeypatch.delenv("HARNESS_QUALIFY")
+        monkeypatch.setattr(startup.time, "sleep", lambda _: marker.write_text(str(os.getpid())))
+        startup.launch(path)
+        supervise.assert_awaited_with("viewer", key, owner_pid=os.getpid())
+        marker.unlink()
+        monkeypatch.setattr(startup.time, "sleep", lambda _: fcntl.flock(fd, fcntl.LOCK_UN))
+        with pytest.raises(Fault, match="first launcher stopped"):
+            startup.launch(path)
+    finally:
+        os.close(fd)
+    configure.assert_called_once_with(path)
+    assert supervise.await_count == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL owner process monitoring")
+def test_viewer_stops_when_owner_exits(monkeypatch):
+    monkeypatch.delenv("HARNESS_LAUNCHER_PID", raising=False)
+    stopped = asyncio.Event()
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"]) as owner:
+
+        async def viewer(cfg, key):
+            owner.terminate()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        async def run():
+            async with asyncio.timeout(3):
+                await startup.supervise(None, None, owner_pid=owner.pid)
+
+        monkeypatch.setattr(startup, "attach", viewer)
+        try:
+            asyncio.run(run())
+        finally:
+            owner.terminate()
+    assert stopped.is_set()
 
 
 def test_failed_check_never_listens(session):
