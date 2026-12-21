@@ -25,7 +25,8 @@ jobs:
       - if: runner.os == 'Windows'
         shell: powershell
         run: ./tests/launcher.ps1
-      - run: npm --prefix examples/javascript install --ignore-scripts
+      - run: npm install --ignore-scripts
+        working-directory: examples/javascript
       - if: runner.os == 'Linux'
         run: |
           python -m pip install "playwright>=1.50,<2"
