@@ -205,12 +205,20 @@ def test_cli_question_and_response_activity(env, controllers):
     assert controllers[0].answered and len(controllers[0].lines) == 1
 
 
+def wait_for_worker_cleanup(api, svc, cid):
+    # The HTTP error is available before the worker finishes closing its controller.
+    if worker := svc.tasks.get(cid):
+        api.runner.run(asyncio.wait_for(worker, timeout=3))
+
+
 def test_cli_wrong_turn_fails_closed(env, controllers):
     api, svc, h, t = env
     first = chat(api, "hello")
+    cid = first.headers["x-harness-conversation-id"]
     controllers[0].stale = True
-    bad = chat(api, "second", first.headers["x-harness-conversation-id"])
+    bad = chat(api, "second", cid)
     assert bad.status_code == 502 and bad.json()["error"]["code"] == "turn_mismatch"
+    wait_for_worker_cleanup(api, svc, cid)
     assert controllers[0].process.returncode == 0
 
 
@@ -238,8 +246,10 @@ def test_unconfirmed_resume_never_retries_input(env, controllers, monkeypatch, b
     assert not controllers[1].lines
     answer = chat(api, "second", cid)
     assert answer.status_code == 502 and answer.json()["error"]["code"] == code
+    assert not svc.db.conv(cid).get("native")
+    wait_for_worker_cleanup(api, svc, cid)
     assert len(controllers) == 2 and len(controllers[1].lines) == 1
-    assert controllers[1].process.returncode == 0 and not svc.db.conv(cid).get("native")
+    assert controllers[1].process.returncode == 0
 
 
 def test_cli_image_path(env, controllers):
