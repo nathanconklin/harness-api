@@ -4,9 +4,11 @@ param(
     [string]$WslRuntimeRoot,
     [switch]$NewWindow,
     [switch]$Qualify,
+    [switch]$QualifyImage,
     [Parameter(DontShow)][guid]$LaunchId = [guid]::Empty
 )
 $ErrorActionPreference = 'Stop'
+if ($Qualify -and $QualifyImage) { throw 'Choose one qualification mode.' }
 if ($NewWindow) {
     # Give Codex callers a visible terminal. Only progress words cross this boundary.
     if ($Distribution.Contains('"') -or ($WslRuntimeRoot -and $WslRuntimeRoot.Contains('"'))) {
@@ -16,12 +18,18 @@ if ($NewWindow) {
     $notice = Join-Path ([IO.Path]::GetTempPath()) "harness-$id.status"
     $arguments = "-NoProfile -File `"$PSCommandPath`" -LaunchId $id -Distribution `"$Distribution`""
     if ($Qualify) { $arguments += " -Qualify" }
+    if ($QualifyImage) { $arguments += " -QualifyImage" }
     if ($WslRuntimeRoot) { $arguments += " -WslRuntimeRoot `"$WslRuntimeRoot`"" }
     try {
         [void][IO.Directory]::CreateDirectory($notice)
         $window = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -PassThru
         $prompted = $false
-        while (-not $window.HasExited) {
+        while ($true) {
+            if ($QualifyImage -and (Test-Path -LiteralPath (Join-Path $notice 'qualified'))) {
+                Write-Output 'Image generation qualified. Run .\start.ps1 to start Harness API.'
+                return
+            }
+            if ($window.HasExited) { break }
             if (Test-Path -LiteralPath (Join-Path $notice 'ready')) {
                 Write-Output 'Live Codex passed. Harness API and the dashboard are ready in the new window.'
                 return
@@ -39,7 +47,7 @@ if ($NewWindow) {
         }
         throw 'Harness API did not become ready. Check the dashboard window for instructions.'
     } finally {
-        foreach ($state in 'ready','attached','setup','failed') {
+        foreach ($state in 'ready','attached','setup','failed','qualified') {
             Remove-Item -LiteralPath (Join-Path $notice $state) -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $notice -ErrorAction SilentlyContinue
@@ -50,12 +58,17 @@ $notice = $null
 try {
     $launch = @('--distribution', $Distribution, '--cd', $PSScriptRoot, '--exec', '/bin/bash', './start.sh')
     if ($Qualify) { $launch += "--qualify" }
+    if ($QualifyImage) { $launch += "--qualify-image" }
     if ($WslRuntimeRoot) { $launch += @('--root', $WslRuntimeRoot) }
     if ($LaunchId -ne [guid]::Empty) {
         $notice = Join-Path ([IO.Path]::GetTempPath()) "harness-$LaunchId.status"
         $launch += @('--notice', $notice)
     }
-    Write-Output "Opening Harness API in WSL 2 ($Distribution). The first terminal controls shutdown."
+    if ($QualifyImage) {
+        Write-Output "Checking image generation only in WSL 2 ($Distribution)."
+    } else {
+        Write-Output "Opening Harness API in WSL 2 ($Distribution). The first terminal controls shutdown."
+    }
     & wsl.exe @launch
     if ($LASTEXITCODE -ne 0) { throw 'Startup or shutdown failed. Review the message above and docs/operations.md.' }
 } catch {

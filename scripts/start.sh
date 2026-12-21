@@ -8,17 +8,23 @@ notice=""
 qualify=0
 usage() {
     cat <<'USAGE'
-Usage: ./start.sh [--root /absolute/linux/path] [--qualify]
+Usage: ./start.sh [--root /absolute/linux/path] [--qualify | --qualify-image]
 Run in an interactive WSL 2 terminal. The default installation is
 ~/.local/share/harness-api, or HARNESS_HOME if set.
 The first dashboard owns the API. Additional dashboards attach to it.
 Use --qualify with the app stopped to repeat guided live checks.
+Use --qualify-image with the app stopped to check image generation only and exit.
 USAGE
 }
 while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
-        --qualify) qualify=1 ;;
+        --qualify|--qualify-image)
+            if [[ "$qualify" != 0 ]]; then
+                echo 'Choose one qualification mode.' >&2
+                exit 2
+            fi
+            if [[ "$1" == --qualify-image ]]; then qualify=image; else qualify=1; fi ;;
         --root|--notice)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "Missing path for $1" >&2
@@ -68,8 +74,37 @@ if [[ ! -O "$base" || -L "$base" || "$(stat -c %a -- "$base")" != 700 ]]; then
 fi
 (
     flock -x 9
+    # Keep the controller, adapters and both dashboards in sync. Leave
+    # private settings and reviewed pins intact.
     if [[ ! -x "$admin" || ! -f "$base/harness.yaml" ]] ||
-        ! "$base/runtime/bin/python" -I -c 'from harness_api.startup import attach; import keyring, tiktoken, pypdf' 2>/dev/null; then
+        ! cmp -s "$source_root/scripts/codex-cli-linux.py" "$base/runtime/share/harness-api/codex-cli-linux.py" ||
+        ! cmp -s "$source_root/config/harness.example.yaml" "$base/runtime/share/harness-api/harness.example.yaml" ||
+        ! "$base/runtime/bin/python" -I -c '
+import sys
+from pathlib import Path
+import harness_api
+from harness_api.startup import attach
+import keyring, tiktoken, pypdf
+source = Path(sys.argv[1])
+installed = Path(harness_api.__file__).parent
+for name in (
+    "adapters/cli.py", "adapters/probe.py", "adapters/tools.py",
+    "adapters/images.py", "adapters/context.py", "adapters/diagnostics.py", "qualification.py", "routing.py",
+    "client.py", "terminal.py", "startup.py", "startup_setup.py", "cli.py",
+    "app.py", "application_key.py", "security.py", "storage.py",
+    "api/dashboard.py", "api/resources.py", "api/inference.py", "services/local_dashboard.py", "services/runs.py",
+    "web/index.html", "web/dashboard.js", "web/dashboard.css",
+):
+    if (installed / name).read_bytes() != (source / name).read_bytes():
+        sys.exit(1)
+' "$source_root/src/harness_api" 2>/dev/null; then
+        if [[ -d "$base/private" ]]; then
+            exec 8<"$base/private"
+            if ! flock -n -x 8; then
+                echo 'Stop the running Harness API session before updating the installation.' >&2
+                exit 2
+            fi
+        fi
         echo "Installing Harness API and dependencies in $base ..."
         HARNESS_HOME="$base" bash "$source_root/scripts/bootstrap.sh" "$source_root"
     fi

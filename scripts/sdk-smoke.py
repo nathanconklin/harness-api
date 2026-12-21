@@ -55,7 +55,7 @@ def dashboard(base, token, pem, terminal):
             path = "harness/sessions/" + cid
             api.post(path + "/start").raise_for_status()
             api.post(path + "/stop").raise_for_status()
-        code = api.post("harness/dashboard/pair").raise_for_status().json()["code"]
+        code = api.post("harness/dashboard/pair/current").raise_for_status().json()["code"]
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
             # Only this isolated browser context sees the disposable self-signed fixture.
@@ -66,6 +66,8 @@ def dashboard(base, token, pem, terminal):
             page.locator("#code").fill(code)
             page.locator("#login button").click()
             expect(page.locator("#rows .row")).to_have_count(8)
+            expect(page.locator("#show-key")).to_be_hidden()
+            assert api.post("harness/dashboard/pair/current").raise_for_status().json()["code"] != code
             expect(page.locator("#rows .timeline i")).to_have_count(240)
             assert page.evaluate(
                 "document.documentElement.scrollHeight <= innerHeight && document.documentElement.scrollWidth <= innerWidth"
@@ -92,6 +94,7 @@ def dashboard(base, token, pem, terminal):
                 expect(page.locator("#rows .row")).to_have_count(8)
                 page.reload()
                 expect(page.locator("#access")).to_have_text("Local · Read-only")
+                expect(page.locator("#show-key")).to_be_hidden()
                 page.locator("#rows .row").first.click()
                 expect(page.locator("#actions button")).to_have_count(0)
                 assert page.evaluate("document.documentElement.scrollHeight <= innerHeight")

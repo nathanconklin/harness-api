@@ -1,5 +1,6 @@
+from .adapters.tools import managed_tools
 from .common import Fault, fields, require
-from .config import CODEX, IMAGE, ROUTES
+from .config import CODEX, CODEX_DEFAULT_IMAGE, IMAGE, ROUTES
 
 
 def one(values, param):
@@ -19,9 +20,18 @@ class Router:
         self.cfg = settings
         self.registry = registry
 
+    def resolve_alias(self, model):
+        if model == CODEX_DEFAULT_IMAGE:
+            # Do not advertise a generator solely because it was requested during setup.
+            report = self.registry.reports.get(IMAGE, {})
+            if report.get("image_generator") == model and self.registry.available(IMAGE):
+                return IMAGE
+            return model
+        return self.cfg.aliases.get(model, model)
+
     def canonical(self, model):
         require(isinstance(model, str), param="model")
-        model = self.cfg.aliases.get(model, model)
+        model = self.resolve_alias(model)
         require(model in ROUTES, 400, "unknown_model", "Unknown model.", "model")
         return model
 
@@ -51,6 +61,19 @@ class Router:
         for route in self.routes(who):
             h = self.cfg.harnesses[ROUTES[route]]
             image = route == IMAGE
+            features = self.registry.features(route)
+            tools_by_mode = {}
+            if route == CODEX and not self.registry.simulation and "runs:execute" in who.policy.scopes:
+                for mode in ("normal", "plan", "goal"):
+                    if mode == "goal" and not who.policy.max_goal_seconds:
+                        continue
+                    # Publish eligibility. Actual runs still need supplied images and approved tasks.
+                    run = dict(
+                        mode=mode,
+                        tasks=True,
+                        input_images={"files:read", "files:write"} <= who.policy.scopes,
+                    )
+                    tools_by_mode[mode] = sorted(managed_tools(self.cfg, run, features))
             models.append(
                 dict(
                     id=route,
@@ -78,10 +101,10 @@ class Router:
                         )
                         for k, v in self.choices(who, route).items()
                     ],
-                    features=self.registry.features(route),
+                    features=features,
+                    managed_tools=tools_by_mode,
                     input_modalities=["text", "image"]
-                    if "image_input" in self.registry.features(route)
-                    and {"files:read", "files:write"} <= who.policy.scopes
+                    if "image_input" in features and {"files:read", "files:write"} <= who.policy.scopes
                     else ["text"],
                     output_formats=["png"] if image else ["text", "json_object", "json_schema"],
                     goal_verification=None

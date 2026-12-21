@@ -6,12 +6,13 @@ import re
 import ssl
 import sys
 
+from . import application_key
 from .adapters import Registry
 from .app import create_app
 from .backup import backup
 from .common import Clock, Fault, found, require, uid
 from .config import home, load_config
-from .security import Auth, init_secret
+from .security import APP_POLICY, Auth, init_secret
 from .services.local_dashboard import Enrollment, local_origin
 from .storage import Store
 
@@ -45,6 +46,10 @@ def parser():
     owner.add_parser("create").add_argument("--name", required=True)
     owner.add_parser("list")
     keys = sub.add_parser("key").add_subparsers(dest="operation", required=True)
+    keys.add_parser("setup-env", help="Register or generate the project .env application key").add_argument(
+        "--owner", required=True
+    )
+    keys.add_parser("rotate-env", help="Replace the application key in .env and revoke its predecessor")
     issue = keys.add_parser("issue")
     issue.add_argument("--owner", required=True)
     issue.add_argument("--device", required=True)
@@ -99,6 +104,17 @@ def provision(db, args):
         return
     if args.operation != "revoke":
         require(sys.stdout.isatty(), 400, "private_terminal", "Use an interactive private terminal.")
+    if args.operation in ("setup-env", "rotate-env"):
+        require(sys.stdin.isatty(), 400, "private_terminal", "Use an interactive private terminal.")
+        if args.operation == "setup-env":
+            application_key.setup(auth, args.owner, lambda prompt: input(prompt + " > "), replace=True)
+            print("Application key registered for this installation.")
+        else:
+            application_key.rotate(auth)
+            print(
+                "Application key rotated in .env. Update clients and revoke the old key on other installations."
+            )
+        return
     with db.tx():
         if args.operation == "issue":
             cert = args.certificate_sha256
@@ -108,6 +124,12 @@ def provision(db, args):
             token = auth.issue(args.owner, args.device, args.policy, expires, cert)
         else:
             old = found(db.sql("SELECT * FROM keys WHERE id=? AND revoked IS NULL", args.key_id).fetchone())
+            require(
+                args.operation == "revoke" or old["policy"] != APP_POLICY,
+                400,
+                "managed_key",
+                "Use harness-admin key rotate-env for the application key.",
+            )
             db.sql("UPDATE keys SET revoked=? WHERE id=?", db.clock.now(), args.key_id)
             db.audit(args.key_id, "key.revoked")
             if args.operation == "revoke":

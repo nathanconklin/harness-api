@@ -10,6 +10,7 @@
 <header><div class="brand"><svg width="31" height="31" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" fill="#15373a" stroke="#397273"/><path d="m8 10 6 6-6 6m8-1h8" stroke="#7ee7d1" stroke-width="2.5" stroke-linejoin="round"/></svg>Harness API</div>
 <span class="divider"></span> <span class="dim">Terminal monitor</span>
 <div class="right"><span id="profile"></span><span id="access" hidden></span><span id="link" role="status">Connecting</span>
+<button id="show-key" hidden aria-haspopup="dialog" aria-label="Reveal API key">API key <span aria-hidden="true">••••</span> Reveal</button>
 <button id="logout" hidden>Sign out</button></div></header>
 <main id="signin" hidden>
 <section class="signin-card">
@@ -26,10 +27,10 @@
 </div>
 <form id="login">
 <h1>Pair this browser</h1>
-<p>Run this command on an authorized device.</p>
+<p>Enter the 12-character pairing code shown in the terminal dashboard, or generate a new code on an authorized device.</p>
 <code>harness-client dashboard pair</code>
 <label for="code">One-time code</label>
-<input id="code" required autocomplete="one-time-code" maxlength="16" placeholder="12 characters" spellcheck="false">
+<input id="code" required autocomplete="one-time-code" minlength="12" maxlength="12" placeholder="12 characters" spellcheck="false">
 <button class="primary">Connect dashboard</button>
 </form>
 <p id="login-error" role="alert"></p>
@@ -44,6 +45,14 @@
 </section>
 <section class="log"><div class="heading"><h2>Recent activity</h2><span id="observer"></span></div><div id="events"></div></section>
 </main>
+<dialog id="key-dialog" aria-labelledby="key-title">
+<div class="eyebrow">PRIVATE CREDENTIAL</div>
+<h2 id="key-title">Application API key</h2>
+<p>Use this key in a trusted client. Keep it out of prompts, screenshots and source control.</p>
+<code id="key-value" translate="no"></code>
+<div class="right"><span id="key-status" role="status"></span>
+<button id="hide-key" autofocus>Hide</button><button id="copy-key" class="primary" disabled>Copy</button></div>
+</dialog>
 <dialog id="drawer">
 <div class="heading"><h2 id="title"></h2><button id="close" class="right" aria-label="Close details">×</button></div>
 <div id="details"></div><div id="actions"></div><p id="notice" role="status"></p>

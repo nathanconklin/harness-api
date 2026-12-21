@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import re
 from uuid import UUID
@@ -12,13 +13,37 @@ from ..common import Fault, encode, require
 from ..config import IMAGE
 from ..platforms.process import Process
 from ..security import check_content
-from ..services.files import read_file
 from ..services.goals import verified_turns
-from ..services.planning import proposal, questions
-from ..services.references import describe, read_approved
-from ..services.vision import image_content
+from ..services.references import read_approved
 from .context import text_input
-from .tools import declarations, perform, spec
+from .diagnostics import rejection
+from .images import collect_image, image_files
+from .tools import client_functions, managed_tools, visible
+
+
+@contextlib.asynccontextmanager
+async def codex_deadline(driver, seconds):
+    """Report the active operation, without exposing PTY contents or credentials."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        async with asyncio.timeout(seconds):
+            yield
+    except TimeoutError:
+        code, operation = driver.phase
+        elapsed = loop.time() - started
+        detail = driver.screen.problem()
+        advice = {
+            "codex_start_timeout": "Check the isolation launcher and native Codex executable.",
+            "codex_terminal_timeout": "Check the Codex version, dedicated login and prompt editor.",
+            "codex_hook_timeout": "Check the managed Codex hooks.",
+        }.get(code, "Check Codex login, provider connectivity and quota.")
+        raise Fault(
+            detail.status if detail else 504,
+            detail.code if detail else code,
+            f"{operation} timed out after {elapsed:.1f}s (limit {seconds:g}s). "
+            + (detail.message if detail else advice),
+        ) from None
 
 
 class Display(pyte.Screen):
@@ -33,133 +58,69 @@ class Display(pyte.Screen):
         if re.fullmatch(r"\x1b\[\d{1,3};\d{1,3}R", data):
             self.replies.append(data)
 
-
-def tools_for(cfg, r, features):
-    if r["mode"] == "image" or r.get("startup_check"):
-        return []
-    tools = declarations(cfg, r, features)
-    tools.append(
-        spec(
-            "harness_progress",
-            "Post a short user-visible work update. Never include secrets or internal reasoning.",
-            {"message": {"type": "string", "maxLength": 2048}},
+    def editor_ready(self):
+        # 0.179 paints a placeholder editor even on the way to login. Wait for
+        # the configured model + working-directory footer under the composer.
+        rows = self.display
+        row = rows[self.cursor.y]
+        footer = rows[self.cursor.y + 1 : self.cursor.y + 4]
+        return (
+            not self.cursor.hidden
+            and row[: self.cursor.x].strip() in ("›", "»")
+            and any(re.search(r"\S\s+·\s+(?:~?/)?workspace\s*$", line) for line in footer)
         )
-    )
-    if r["mode"] == "plan" and "isolated_commands" in features:
-        strings = {"type": "array", "items": {"type": "string"}}
-        tools.append(
-            spec(
-                "harness_propose_checks",
-                "Record success criteria, ordered tasks and read-only verification argv arrays for human approval. Use an empty checks list if no checks apply.",
-                {"tasks": strings, "criteria": strings, "checks": {"type": "array", "items": strings}},
-            )
-        )
-    if r["mode"] == "goal" and r.get("tasks"):
-        tools.append(
-            spec(
-                "harness_task",
-                "Report progress for an approved task by 1-based index. Only the supervisor can mark work verified.",
-                {
-                    "index": {"type": "integer", "minimum": 1},
-                    "status": {"type": "string", "enum": ["working", "done", "blocked"]},
-                },
-            )
-        )
-    if "questions" in features:
-        tools.append(
-            spec(
-                "harness_questions",
-                "Ask a group of related questions. Recommended is an option ID.",
-                {
-                    "questions": {
-                        "type": "array",
-                        "maxItems": 10,
-                        "items": {
-                            "type": "object",
-                            "required": ["id", "text", "type"],
-                            "properties": {
-                                "id": {"type": "string"},
-                                "text": {"type": "string"},
-                                "context": {"type": "string"},
-                                "type": {"enum": ["text", "yes_no", "single_select", "multiple_select"]},
-                                "allow_free_text": {"type": "boolean"},
-                                "recommended": {"type": "string"},
-                                "options": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "object",
-                                        "required": ["id", "label"],
-                                        "properties": {
-                                            "id": {"type": "string"},
-                                            "label": {"type": "string"},
-                                        },
-                                    },
-                                },
-                            },
-                        },
-                    }
-                },
-            )
-        )
-        tools.append(
-            spec(
-                "harness_question",
-                "Pause to ask the user a question.",
-                {"question": {"type": "string", "maxLength": 2048}},
-            )
-        )
-    if r.get("input_images") and "image_input" in features:
-        tools.append(
-            spec(
-                "harness_view_image",
-                "Inspect an image explicitly supplied with this turn.",
-                {"index": {"type": "integer", "minimum": 1, "maximum": len(r["input_images"])}},
-            )
-        )
-    if "client_tools" in features:
-        for entry in r.get("tools", []):
-            f = entry["function"]
-            tools.append(
-                dict(name=f["name"], description=f.get("description", ""), inputSchema=f["parameters"])
-            )
-    return [{k: v for k, v in t.items() if k != "type"} for t in tools]
 
-
-def image_files(home, thread):
-    require(str(UUID(thread)) == thread, 502, "invalid_session", "Expected a CLI session UUID.")
-    folder = home / "generated_images" / thread
-    require(
-        not any(p.is_symlink() for p in (home, folder.parent, folder)),
-        502,
-        "invalid_image",
-        "Invalid image directory.",
-    )
-    return {p.name: p for p in folder.glob("*.png")}
-
-
-def new_image(home, thread, before, maximum):
-    paths = image_files(home, thread)
-    names = paths.keys() - before
-    require(len(names) == 1, 502, "image_count", "Expected one new image in this session.")
-    path = paths[names.pop()]
-    require(
-        path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1,
-        502,
-        "invalid_image",
-        "Unsafe generated image.",
-    )
-    return base64.b64encode(read_file(path, maximum)).decode()
-
-
-def visible(value):
-    require(
-        isinstance(value, str) and not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", value),
-        502,
-        "invalid_output",
-        "Invalid CLI message.",
-    )
-    check_content(value)
-    return value
+    def problem(self):
+        # Only fixed messages can leave this boundary. Terminal text cannot
+        # confirm a turn, approve a dialog, or grant tool access.
+        text = " ".join(self.display).lower()
+        if any(
+            s in text
+            for s in ("sign in with chatgpt", "not logged in", "401 unauthorized", "token has expired")
+        ):
+            return Fault(503, "codex_login", "Codex requires sign-in. Check the dedicated WSL login.")
+        if any(
+            s in text
+            for s in (
+                "error sending request",
+                "failed to connect",
+                "connection refused",
+                "dns error",
+                "stream disconnected before completion",
+            )
+        ):
+            return Fault(
+                503, "codex_connection", "Codex could not connect. Check the provider relay and network."
+            )
+        if any(s in text for s in ("hooks need review", "hook timed out after", "hook failed")):
+            return Fault(
+                503,
+                "codex_hook_failed",
+                "Codex reported a hook problem. Review the managed controller and CLI version.",
+            )
+        if any(
+            s in text
+            for s in (
+                "usage limit reached",
+                "hit your usage limit",
+                "rate limit exceeded",
+                "429 too many requests",
+            )
+        ):
+            return Fault(503, "codex_capacity", "Check Codex account capacity and rate limits.")
+        if any(
+            s in text
+            for s in (
+                "model is not supported",
+                "model is not available",
+                "model_not_found",
+                "unsupported reasoning effort",
+            )
+        ):
+            return Fault(503, "codex_model", "Check the selected Codex model and reasoning effort.")
+        if "mcp startup failed" in text or "mcp client for" in text and "failed to start" in text:
+            return Fault(503, "codex_tools", "Check the managed Codex tool server and controller.")
+        return None
 
 
 class CodexCLI:
@@ -186,6 +147,10 @@ class CodexCLI:
         self.screen = Display()
         self.alive = True
         self.native_id = None
+        self.resume_id = None
+        self.progress = False
+        self.trace = None
+        self.phase = ("codex_start_timeout", "Starting Codex CLI")
         self.pending = None
         self.turn_id = None
         self.home = workspace.parent / "sessions" / "codex"
@@ -202,10 +167,75 @@ class CodexCLI:
         self.alive = value
 
     async def receive(self):
-        event = await self.events.get()
-        if isinstance(event, Exception):
-            raise event
-        return event
+        while True:
+            event = await self.events.get()
+            if isinstance(event, Exception):
+                if isinstance(event, Fault) and event.code == "worker_exited":
+                    problem = self.screen.problem()
+                    if problem:
+                        raise problem
+                raise event
+            if self.trace:
+                self.trace.observe(event, self.native_id or self.resume_id, self.turn_id)
+            kind = event.get("event")
+            if kind == "tool_rejected":
+                # A refused foreign call must not interrupt the primary turn.
+                continue
+            if kind == "rejected":
+                raise rejection(event.get("hook"), event.get("reason"))
+            if kind == "secondary_start_blocked":
+                if not self.native_id or not self.turn_id:
+                    raise rejection("SessionStart", "wrong_session")
+                continue
+            if kind == "SessionStart" and (self.native_id or event.get("source") == "compact"):
+                # Codex may compact before a submission or mid-turn. Only the
+                # original SessionStart can bind an identity.
+                if not self.native_id:
+                    raise rejection(kind, "missing_session")
+                if event.get("session_id") != self.native_id:
+                    raise rejection(kind, "wrong_session")
+                if event.get("source") != "compact":
+                    raise rejection(kind, "duplicate_session")
+                continue
+            if kind == "UserPromptSubmit" and self.turn_id:
+                raise rejection(kind, "duplicate_submit")
+            if kind in ("Stop", "Interrupt"):
+                self.finish_turn(event)
+            return event
+
+    def finish_turn(self, event):
+        kind = event["event"]
+        if not self.native_id or event.get("session_id") != self.native_id:
+            raise rejection(kind, "wrong_session")
+        if not self.turn_id:
+            raise rejection(kind, "no_active_turn")
+        if not event.get("turn_id"):
+            raise rejection(kind, "missing_turn")
+        if event["turn_id"] != self.turn_id:
+            raise rejection(kind, "wrong_turn")
+        self.turn_id = None
+        if kind == "Interrupt":
+            self.healthy = False
+            # Only disposable checks have controlled input. An ordinary
+            # conversation could contain text resembling a provider warning.
+            detail = self.screen.problem() if self.trace else None
+            if detail:
+                self.trace.hint = detail.code
+            raise Fault(
+                502,
+                "codex_interrupted",
+                "Codex interrupted the active turn before completion. "
+                + (detail.message if detail else "Check the Codex terminal and provider connection."),
+            )
+
+    def confirmed(self, step):
+        if self.trace:
+            self.trace.last_success = step
+
+    def stage(self, code, operation):
+        self.phase = (code, operation)
+        if self.progress:
+            print(operation + "…", flush=True)
 
     async def drain(self):
         try:
@@ -215,14 +245,31 @@ class CodexCLI:
             await self.events.put(exc)
 
     async def render(self):
+        waiting_for_editor = False
         while True:
             event = await self.channel.receive()
-            if event.get("event") != "screen":
+            if event.get("event") == "relay_error":
+                raise Fault(503, "codex_connection", "Codex cannot reach the private provider relay.")
+            if event.get("event") == "PtyReady":
+                waiting_for_editor = True
+            elif event.get("event") == "screen":
+                self.screen.stream.feed(base64.b64decode(event["data"], validate=True))
+                while self.screen.replies:
+                    await self.channel.send(dict(op="cursor", reply=self.screen.replies.pop()))
+            else:
+                if event.get("event") == "SessionStart":
+                    waiting_for_editor = False
                 await self.events.put(event)
                 continue
-            self.screen.stream.feed(base64.b64decode(event["data"], validate=True))
-            while self.screen.replies:
-                await self.channel.send(dict(op="cursor", reply=self.screen.replies.pop()))
+            if waiting_for_editor:
+                if self.screen.editor_ready():
+                    waiting_for_editor = False
+                    await self.events.put({"event": "TerminalReady"})
+                elif not self.resume_id:
+                    # A restored transcript may itself contain diagnostic strings.
+                    problem = self.screen.problem()
+                    if problem:
+                        raise problem
 
     async def start(self, c, r):
         prev = c.get("native", {}).get("id") if "resume" in self.features else None
@@ -244,10 +291,15 @@ class CodexCLI:
         return await self.open_terminal(c, r, None)
 
     async def open_terminal(self, c, r, prev):
+        self.resume_id = prev
+        self.stage("codex_start_timeout", "Starting Codex CLI")
         binary = self.cfg.harnesses["codex"].executable[self.cfg.execution_profile]
         settings = r["effective"]
-        self.tools = tools_for(self.cfg, r, self.features)
-        self.allowed = {t["name"] for t in self.tools}
+        self.managed = managed_tools(self.cfg, r, self.features)
+        self.clients = client_functions(self.cfg, r, self.features)
+        self.allowed = self.managed.keys() | self.clients.keys()
+        self.tools = [tool.schema(name, self.cfg, r) for name, tool in self.managed.items()]
+        self.tools.extend(self.clients.values())
         # The launcher only accepts the interactive CLI shape, never a shell command.
         args = [
             binary,
@@ -262,19 +314,79 @@ class CodexCLI:
         ]
         if settings["reasoning_effort"] != "provider_default":
             args += ["-c", "model_reasoning_effort=" + encode(settings["reasoning_effort"])]
+        if r["mode"] == "image":
+            require(not self.allowed, 502, "tool_not_authorized", "Image workers cannot use project tools.")
+            args += ["-c", 'features.code_mode.direct_only_tool_namespaces=["image_gen"]']
+        elif self.allowed:
+            # Code-mode-only models can otherwise see a deferred namespace
+            # without being able to discover any of the broker's functions.
+            args += ["-c", 'features.code_mode.direct_only_tool_namespaces=["mcp__harness"]']
         if prev:
             args += ["resume", str(UUID(prev))]
-        await self.channel.launch(self.cfg, self.workspace, "codex", r["mode"], args)
+        await self.channel.launch(
+            self.cfg, self.workspace, "codex", r["mode"], args, mcp_tools=sorted(self.allowed)
+        )
         await self.channel.send(dict(op="configure", tools=self.tools))
         self.pump = asyncio.create_task(self.drain())
+        self.stage("codex_terminal_timeout", "Waiting for Codex terminal readiness")
         event = await self.receive()
-        require(
-            event.get("event") == "SessionStart", 502, "not_ready", "Expected a trusted CLI startup hook."
-        )
-        self.native_id = str(UUID(event["session_id"]))
-        require(not prev or prev == self.native_id, 409, "session_mismatch", "Wrong resumed CLI session.")
+        if event.get("event") != "TerminalReady":
+            # Older controllers can supply a trusted startup hook immediately.
+            self.confirm_session(event)
+        else:
+            self.confirmed("terminal ready")
         self.fresh = not prev
-        return "native_resumed" if prev else "reconstructed" if c["history"] else "started"
+        if prev:
+            return "native_resumed" if self.native_id else "resume_pending"
+        return "reconstructed" if c["history"] else "started"
+
+    def confirm_session(self, event):
+        require(
+            event.get("event") == "SessionStart", 502, "not_ready", "Expected a managed SessionStart hook."
+        )
+        session = event.get("session_id")
+        try:
+            valid = isinstance(session, str) and str(UUID(session)) == session
+        except ValueError:
+            valid = False
+        require(valid, 502, "invalid_session", "Invalid Codex session UUID.")
+        require(
+            not self.resume_id or session == self.resume_id,
+            502,
+            "session_mismatch",
+            "Wrong resumed CLI session.",
+        )
+        self.native_id = session
+        self.confirmed("SessionStart")
+
+    async def submit(self, line):
+        # A first turn causes Codex 0.179 to deliver SessionStart followed by
+        # UserPromptSubmit. Never retry an ambiguous paste or send a warm-up.
+        self.stage("codex_submit_timeout", "Submitting the Codex prompt")
+        async with codex_deadline(self, self.cfg.limits.startup):
+            await self.channel.send(dict(op="submit", text=line))
+            self.confirmed("prompt sent to controller")
+            if self.native_id is None:
+                self.stage("codex_hook_timeout", "Waiting for the Codex SessionStart hook")
+                self.confirm_session(await self.receive())
+            self.stage("codex_hook_timeout", "Waiting for the Codex UserPromptSubmit hook")
+            ev = await self.receive()
+            require(
+                ev.get("event") == "UserPromptSubmit"
+                and ev.get("session_id") == self.native_id
+                and ev.get("digest") == hashlib.sha256(line.encode()).hexdigest()
+                and isinstance(ev.get("turn_id"), str)
+                and ev["turn_id"]
+                and ev["turn_id"] not in self.seen,
+                502,
+                "dispatch_mismatch",
+                "Missing or mismatched CLI submission.",
+            )
+        self.turn_id = ev["turn_id"]
+        self.confirmed("UserPromptSubmit")
+        self.seen.add(self.turn_id)
+        self.fresh = False
+        self.stage("codex_reply_timeout", "Waiting for the Codex model response")
 
     async def close(self):
         self.alive = False
@@ -296,6 +408,7 @@ class CodexCLI:
 
     async def result(self, ident, value):
         await self.channel.send(dict(op="result", id=ident, text=encode(value)))
+        self.confirmed("tool result sent")
 
     async def exchange(self, c, r):
         image = r["mode"] == "image"
@@ -312,36 +425,42 @@ class CodexCLI:
                 value = r["answer" if kind == "question" else "tool_result"]
             await self.result(ident, value)
         else:
-            before = set(image_files(self.home, self.native_id)) if image else set()
-            prompt = text_input(c, r, self.fresh)
             if image:
-                prompt = (
-                    "Generate one image using the built-in image generation tool. Use only the following image description: "
-                    + encode(r["prompt"])
+                thread = self.native_id or self.resume_id
+                before = set(image_files(self.home, thread)) if thread else set()
+                if not thread:
+                    root = self.home / "generated_images"
+                    require(
+                        not self.home.is_symlink() and not root.is_symlink(),
+                        502,
+                        "invalid_image",
+                        "Invalid image directory.",
+                    )
+                    existing = {p.name for p in root.glob("*")}
+            prompt = text_input(c, r, self.fresh)
+            if image and self.trace:
+                # Only a disposable test may use a fixed provider hint for diagnosis.
+                prompt += (
+                    " If blocked, reply with exactly TOOL_NOT_FOUND when unavailable, TOOL_DENIED when "
+                    "refused, QUOTA_EXCEEDED for a usage limit, or TOOL_ERROR for any other tool error."
                 )
             elif "harness_progress" in self.allowed:
                 prompt = (
-                    "Use harness_progress for brief public updates during work. Use only the supplied harness tools for project access.\n"
+                    "Call the tools in the mcp__harness namespace directly. Use harness_progress for "
+                    "brief public updates. Use only the supplied harness tools for project access.\n"
                     + prompt
                 )
             # A single escaped record prevents control keys, slash commands and pasted newlines.
             line = "Harness request (JSON string): " + encode(prompt)
             check_content(line)
-            await self.channel.send(dict(op="submit", text=line))
-            ev = await self.receive()
-            require(
-                ev.get("event") == "UserPromptSubmit"
-                and ev.get("session_id") == self.native_id
-                and ev.get("digest") == hashlib.sha256(line.encode()).hexdigest()
-                and ev.get("turn_id")
-                and ev["turn_id"] not in self.seen,
-                502,
-                "dispatch_mismatch",
-                "Missing or mismatched CLI submission.",
-            )
-            self.turn_id = ev["turn_id"]
-            self.seen.add(self.turn_id)
-            self.fresh = False
+            await self.submit(line)
+            if image and not thread:
+                require(
+                    self.native_id not in existing,
+                    502,
+                    "invalid_image",
+                    "Unexpected existing image session.",
+                )
             if not image:
                 yield {"type": "activity", "text": "Codex started working."}
         while True:
@@ -349,82 +468,60 @@ class CodexCLI:
             if ev.get("event") == "tool":
                 name, args, ident = ev["name"], ev["arguments"], ev["id"]
                 require(
-                    name in self.allowed and isinstance(args, dict),
+                    isinstance(name, str) and name in self.allowed,
                     502,
-                    "unknown_tool",
-                    "Invalid CLI tool.",
+                    "tool_not_authorized",
+                    "The requested tool is not authorized for this session.",
                 )
+                require(isinstance(args, dict), 502, "unknown_tool", "Invalid CLI tool.")
                 check_content(args)
                 yield {"type": "tool", "kind": name, "status": "requested"}
-                if name == "harness_progress":
-                    text = visible(args["message"])
-                    require(0 < len(text) <= 2048)
-                    yield {"type": "activity", "text": text}
-                    value = "Delivered."
-                elif name == "harness_view_image":
-                    content = image_content(self.workspace, r, args.get("index"), self.cfg.limits)
-                    await self.channel.send(dict(op="result", id=ident, content=content))
-                    if args["index"] not in r.setdefault("viewed_images", []):
-                        r["viewed_images"].append(args["index"])
-                    continue
-                elif name == "harness_propose_checks":
-                    yield {"type": "proposal", "value": proposal(args)}
-                    value = "Recorded for review. No commands executed."
-                elif name == "harness_task":
-                    yield {"type": "progress", "index": args.get("index"), "status": args.get("status")}
-                    value = "Progress recorded."
-                elif name == "harness_questions":
-                    self.pending = (ident, "question")
-                    yield dict(type="question", questions=questions(args.get("questions")))
-                    return
-                elif name == "harness_question":
-                    text = visible(args["question"])
-                    require(0 < len(text) <= 2048)
-                    self.pending = (ident, "question")
-                    yield dict(
-                        type="question",
-                        questions=[dict(id="reply", type="text", text=text, allow_free_text=True)],
-                    )
-                    return
-                elif name == "harness_read_reference":
-                    op = describe(self.cfg, args["name"])
-                    if op not in r.get("granted_operations", []):
-                        self.pending = (ident, "permission")
-                        yield dict(
-                            type="permission",
-                            operation=op,
-                            justification="Read this registered reference into the current Codex session.",
-                        )
-                        return
-                    value = read_approved(self.cfg, op)
-                elif name in ("harness_exec", "harness_fetch"):
-                    yield {
-                        "type": "activity",
-                        "text": "Running an isolated command."
-                        if name == "harness_exec"
-                        else "Fetching a pinned dependency.",
-                    }
-                    value = await perform(self.cfg, r, self.workspace, name, args)
-                else:
+                if name in self.clients:
                     self.pending = (ident, "client_tool")
                     yield dict(type="client_tool", name=name, arguments=args)
                     return
-                await self.result(ident, value)
+                tool = self.managed[name]
+                if tool.activity:
+                    yield dict(type="activity", text=tool.activity)
+                outcome = await tool.handler(self.cfg, self.workspace, r, args)
+                if outcome.event:
+                    kind = outcome.event["type"]
+                    if kind in ("permission", "question"):
+                        self.pending = (ident, kind)
+                        yield outcome.event
+                        return
+                    yield outcome.event
+                if outcome.content is not None:
+                    await self.channel.send(dict(op="result", id=ident, content=outcome.content))
+                    if args["index"] not in r.setdefault("viewed_images", []):
+                        r["viewed_images"].append(args["index"])
+                else:
+                    await self.result(ident, outcome.result)
                 continue
             require(
-                ev.get("event") == "Stop"
-                and ev.get("session_id") == self.native_id
-                and ev.get("turn_id") == self.turn_id,
+                ev.get("event") == "Stop",
                 502,
-                "turn_mismatch",
-                "CLI turn was interrupted or out of sync.",
+                "codex_unexpected_event",
+                "Expected a Codex tool call or a matching Stop hook.",
             )
-            self.turn_id = None
+            self.confirmed("Stop")
             if image:
-                yield {
-                    "type": "image",
-                    "data": new_image(self.home, self.native_id, before, self.cfg.limits.max_image),
-                }
+                self.stage("image_timeout", "Checking the generated image in this Codex session")
+                if self.trace:
+                    self.trace.image_hint(ev.get("message"), self.screen.problem())
+                try:
+                    data = await collect_image(
+                        self.home, self.native_id, before, self.cfg.limits.max_image, self.trace
+                    )
+                except Fault as exc:
+                    if self.trace and exc.code in {"image_missing", "image_directory_missing"}:
+                        self.trace.raise_image_hint()
+                    raise
+                self.confirmed("generated image read")
+                if self.trace:
+                    self.trace.image["invocation"] = "file_observed"
+                    self.trace.hint = None
+                yield {"type": "image", "data": data}
             else:
                 require(
                     len(r.get("viewed_images", [])) == len(r.get("input_images", [])),

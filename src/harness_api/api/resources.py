@@ -63,7 +63,7 @@ async def models(request: Request):
 @router.get("/models/{name:path}")
 async def retrieve(name: str, request: Request):
     svc, w = context(request, "models:read")
-    name = svc.cfg.aliases.get(name, name)
+    name = svc.router.resolve_alias(name)
     require(name in svc.router.routes(w), 404, "model_not_found", "Model not found.")
     return model(name)
 
@@ -82,6 +82,8 @@ async def conversations(request: Request):
         "SELECT data FROM conversations WHERE owner=? ORDER BY modified DESC,id", w.owner
     ):
         c = json.loads(row[0])
+        if w.application and not c.get("application"):
+            continue
         items.append(dict(**conversation(c), revision=c["rev"], model=c["model"], plans=c["plans"]))
     return listing(items, request)
 
@@ -121,14 +123,14 @@ async def create(request: Request, response: Response):
     require(isinstance(data.get("metadata", {}), dict))
 
     def new():
-        c = svc.db.new(w.owner, metadata=data.get("metadata"))
+        c = svc.db.new(w.owner, metadata=data.get("metadata"), application=w.application)
         add_items(c, data.get("items", []))
         svc.db.save(c)
         return c["id"]
 
     with svc.db.tx():
-        cid, _ = svc.db.dedup(w.owner, key(request), ["create", data], new)
-    c = svc.db.conv(cid, w.owner)
+        cid, _ = svc.db.dedup(w.ledger_owner, key(request), ["create", data], new)
+    c = svc.db.conversation_for(w, cid)
     response.headers["X-Harness-Conversation-Id"] = cid
     response.headers["ETag"] = f'"{c["rev"]}"'
     return conversation(c)
@@ -137,7 +139,7 @@ async def create(request: Request, response: Response):
 @router.get("/conversations/{cid}")
 async def details(cid: str, request: Request, response: Response):
     svc, w = context(request, "conversations:read")
-    c = svc.db.conv(cid, w.owner)
+    c = svc.db.conversation_for(w, cid)
     response.headers["ETag"] = f'"{c["rev"]}"'
     return conversation(c)
 
@@ -187,7 +189,7 @@ async def delete(cid: str, request: Request):
 @router.get("/conversations/{cid}/items")
 async def items(cid: str, request: Request):
     svc, w = context(request, "conversations:read")
-    rows = svc.db.conv(cid, w.owner)["history"]
+    rows = svc.db.conversation_for(w, cid)["history"]
     if request.query_params.get("order", "desc") == "desc":
         rows.reverse()
     return listing([item_view(x) for x in rows], request)
@@ -196,7 +198,7 @@ async def items(cid: str, request: Request):
 @router.get("/conversations/{cid}/items/{mid}")
 async def item(cid: str, mid: str, request: Request):
     svc, w = context(request, "conversations:read")
-    rows = svc.db.conv(cid, w.owner)["history"]
+    rows = svc.db.conversation_for(w, cid)["history"]
     return item_view(found(next((m for m in rows if m["id"] == mid), None)))
 
 
@@ -307,7 +309,7 @@ async def run_control(rid: str, action: str, request: Request):
     result = await svc.control(
         w, rid, action, data.get("side_effects_reconciled") is True, data.get("workspace_digest")
     )
-    if getattr(request.state, "browser_session", None):
+    if getattr(request.state, "browser_mode", None):
         return {"id": rid, "status": result["status"]}
     return result
 

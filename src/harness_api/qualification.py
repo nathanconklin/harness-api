@@ -12,11 +12,23 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import yaml
+
 from .adapters import Registry, hash_file, qualification_identity
-from .adapters.cli import CodexCLI
+from .adapters.cli import CodexCLI, codex_deadline
+from .adapters.diagnostics import verification
 from .adapters.probe import probe
+from .adapters.tools import effective_features
 from .common import Fault, encode, require
-from .config import CODEX, IMAGE, Settings
+from .config import (
+    CODEX,
+    CODEX_DEFAULT_EFFORT,
+    CODEX_DEFAULT_IMAGE,
+    CODEX_DEFAULT_MODEL,
+    IMAGE,
+    Loader,
+    Settings,
+)
 from .platforms.linux import execute
 from .platforms.relay import credential_profile, provider_relay
 from .platforms.wsl import require_native
@@ -87,9 +99,12 @@ async def interaction_test(cfg, root, feature):
     conv = {"history": [], "plans": []}
     features = [feature]
     if feature == "questions":
-        run["prompt"] = (
-            "Use harness_question to ask me for the test value. Then return only the value I provide."
+        tool = (
+            "harness_questions"
+            if "harness_question" in harness.disabled_managed_tools
+            else "harness_question"
         )
+        run["prompt"] = f"Use {tool} to ask me for the test value. Then return only the value I provide."
         expected = "question"
     elif feature == "client_tools":
         run["tools"] = [
@@ -112,7 +127,7 @@ async def interaction_test(cfg, root, feature):
         expected = "permission"
     driver = CodexCLI(cfg, CODEX, workspace, features)
     try:
-        async with asyncio.timeout(cfg.limits.startup + 90):
+        async with codex_deadline(driver, cfg.limits.startup + 90):
             await driver.start(conv, run)
             events = [event async for event in driver.turn(conv, run)]
             require(
@@ -136,14 +151,124 @@ async def interaction_test(cfg, root, feature):
         await driver.close()
 
 
+async def image_probe(cfg, private):
+    result = await probe(
+        cfg, SimpleNamespace(live=True, image=True, model=None, effort=None, progress=True, private=private)
+    )
+    require(
+        result.get("turns") == 1 and result.get("image_bytes", 0) > 0,
+        502,
+        "probe_failed",
+        "The live probe did not confirm one valid image.",
+    )
+    return result
+
+
+def qualify_image(path, ask):
+    """Reuse the approved text environment without changing any model or isolation setting."""
+    from .startup_setup import load_installation
+
+    initial = path.read_bytes()
+    cfg = load_installation(path)
+    private = path.parent / "private"
+    retry = "Run ./start.sh --qualify or .\\start.ps1 -Qualify for full qualification with images."
+    source = Path(sys.prefix) / "share/harness-api/codex-cli-linux.py"
+    registry = Registry(cfg)
+    require(registry.available(CODEX), 409, "text_unqualified", retry)
+    text = registry.reports[CODEX]
+    h = cfg.harnesses["codex"]
+    require(
+        source.is_file()
+        and hash_file(source) == text["launcher_sha256"]
+        and text.get("environment") == qualification_identity(cfg)
+        and text.get("evidence", {}).get("isolation") == "passed"
+        and h.image_generator
+        and h.image_orchestrator in h.models
+        and "provider_default" in h.models[h.image_orchestrator].efforts,
+        409,
+        "qualification_required",
+        retry,
+    )
+    profile = credential_profile(cfg)
+    previous = cfg.isolation.qualification.read_bytes()
+    reports = json.loads(previous)
+    require(reports.get(CODEX) == text, 409, "qualification_changed", retry)
+    # An image check cannot grant Internet access or change approved text capabilities.
+    image_report = dict(
+        text,
+        features=["image"],
+        live_verified=False,
+        internet_permitted=False,
+        image_generator=h.image_generator,
+    )
+    image_report.pop("evidence", None)
+    reports[IMAGE] = image_report
+
+    async def check():
+        async with provider_relay(profile):
+            return await image_probe(pending, private)
+
+    print(
+        f"Testing {h.image_generator} through {h.image_orchestrator}. One live image request uses provider capacity."
+    )
+    require(ask("Type test to run the image check") == "test", 400, "cancelled", "Image check cancelled.")
+    with tempfile.TemporaryDirectory(dir=private) as work:
+        pending = cfg.model_copy(deep=True)
+        pending.isolation.qualification = Path(work) / "pending.json"
+        atomic(pending.isolation.qualification, encode(reports).encode())
+        result = asyncio.run(check())
+    print(json.dumps(result, indent=2))
+    require(
+        ask("Type approve to save the image qualification") == "approve",
+        400,
+        "declined",
+        "No qualification was saved.",
+    )
+    require(
+        path.read_bytes() == initial
+        and cfg.isolation.qualification.read_bytes() == previous
+        and registry.available(CODEX)
+        and hash_file(source) == text["launcher_sha256"],
+        409,
+        "qualification_changed",
+        "Installation changed during the check. No qualification was saved.",
+    )
+    credential_profile(cfg)
+    image_report.update(live_verified=True, evidence={"image": result})
+    target = private / ("qualification-" + secrets.token_hex(8) + ".json")
+    atomic(target, encode(reports).encode())
+    try:
+        data = yaml.load(initial, Loader=Loader)
+        data["isolation"]["qualification"] = str(target)
+        reviewed = Registry(Settings.model_validate(data))
+        require(
+            reviewed.available(CODEX) and reviewed.available(IMAGE),
+            503,
+            "qualification_changed",
+            "Cannot validate the reviewed image qualification.",
+        )
+        atomic(path, yaml.safe_dump(data, sort_keys=False).encode())
+    except BaseException:
+        if path.read_bytes() == initial:
+            target.unlink(missing_ok=True)
+        raise
+    print(f"Image qualification saved. Start Harness API to use {IMAGE}.")
+
+
 async def collect(cfg, root, image):
     profile = credential_profile(cfg)
+    print("Dedicated Codex login file and permissions checked.", flush=True)
     from .services.parsing import isolated
 
     print(
         "Checking isolated Bash, separate workspaces, read-only access and network isolation…", flush=True
     )
-    await isolation_test(cfg, root)
+    try:
+        await isolation_test(cfg, root)
+    except TimeoutError:
+        raise Fault(
+            504, "isolation_timeout", f"Isolated command exceeded the {cfg.limits.tool}s tool timeout."
+        ) from None
     require(
         await isolated(cfg, b"first,second", "test.csv") == {"test.csv.txt": b"first\tsecond"},
         503,
@@ -170,26 +295,41 @@ async def collect(cfg, root, image):
     provisional = root / "pending.json"
     cfg.isolation.qualification = provisional
     results = {"isolation": "passed", "text": []}
+    print("Sandbox checks passed. Starting the private provider relay…", flush=True)
     async with provider_relay(profile):
+        print("Provider relay socket ready.", flush=True)
         for name, choices in h.models.items():
             for effort in choices.efforts:
                 print(f"Checking Codex {name} ({effort})…", flush=True)
                 atomic(provisional, encode(reports).encode())
-                evidence = await probe(
-                    cfg, SimpleNamespace(live=True, image=False, model=name, effort=effort)
-                )
+                # The disposable qualification directory is inside the private
+                # installation. Keep only the sanitized report outside it.
+                with verification(cfg, root.parent, "qualification") as trace:
+                    evidence = await probe(
+                        cfg,
+                        SimpleNamespace(
+                            live=True, image=False, model=name, effort=effort, progress=True, trace=trace
+                        ),
+                    )
                 results["text"].append(evidence)
         for feature in ("resume", "questions", "client_tools", "read_reference", "image_input"):
-            print(f"Checking {feature}…", flush=True)
+            if not effective_features(h, [feature]):
+                results[feature] = "disabled_by_policy"
+                print(f"Skipping {feature} (disabled by policy).", flush=True)
+                continue
             try:
                 if feature == "resume":
                     reports[CODEX]["features"].append("resume")
                     atomic(provisional, encode(reports).encode())
                 for name, choices in h.models.items():
                     for effort in choices.efforts:
+                        print(f"Checking {feature} with {name} ({effort})…", flush=True)
                         if feature == "resume":
                             result = await probe(
-                                cfg, SimpleNamespace(live=True, image=False, model=name, effort=effort)
+                                cfg,
+                                SimpleNamespace(
+                                    live=True, image=False, model=name, effort=effort, progress=True
+                                ),
                             )
                             require(result["native_resume"])
                         else:
@@ -205,6 +345,7 @@ async def collect(cfg, root, image):
                 if feature == "resume":
                     reports[CODEX]["features"].remove("resume")
                 results[feature] = getattr(exc, "code", "failed")
+                print(f"Skipping {feature} ({results[feature]}).", flush=True)
             else:
                 results[feature] = "passed"
                 if feature != "resume":
@@ -212,15 +353,15 @@ async def collect(cfg, root, image):
                 if feature == "read_reference":
                     reports[CODEX]["features"].append("permissions")
         if image:
+            print(f"Checking image generation ({image})…", flush=True)
             reports[IMAGE] = dict(base, features=["image"], image_generator=h.image_generator)
             atomic(provisional, encode(reports).encode())
             try:
-                results["image"] = await probe(
-                    cfg, SimpleNamespace(live=True, image=True, model=None, effort=None)
-                )
+                results["image"] = await image_probe(cfg, root.parent)
             except (Fault, OSError, ValueError, TimeoutError) as exc:
                 reports.pop(IMAGE)
                 results["image"] = getattr(exc, "code", "failed")
+                print(f"Skipping image generation ({results['image']}). Text checks passed.", flush=True)
     return reports, results
 
 
@@ -250,7 +391,7 @@ async def vision_test(cfg, root):
     conv = {"history": [], "plans": []}
     driver = CodexCLI(cfg, CODEX, workspace, ["image_input"])
     try:
-        async with asyncio.timeout(cfg.limits.startup + 90):
+        async with codex_deadline(driver, cfg.limits.startup + 90):
             await driver.start(conv, run)
             events = [e async for e in driver.turn(conv, run)]
             require(
@@ -269,11 +410,15 @@ def guided(base, data, ask):
     source = Path(sys.prefix) / "share/harness-api/codex-cli-linux.py"
     require(source.is_file(), 503, "launcher_missing", "Update the installed Harness API package.")
     launcher = base / "bin" / ("codex-cli-" + hash_file(source)[:16] + ".py")
+    h = data["harnesses"]["codex"]
+    saved_binary = h.get("executable", {}).get("wsl2", "")
     binary = (
         Path(
             ask(
                 "Reviewed native Codex executable",
-                shutil.which("codex") or str(Path.home() / ".local/bin/codex"),
+                saved_binary
+                if saved_binary.startswith("/")
+                else shutil.which("codex") or str(Path.home() / ".local/bin/codex"),
             )
         )
         .expanduser()
@@ -286,7 +431,6 @@ def guided(base, data, ask):
         "missing_codex",
         "Install the native Linux Codex CLI.",
     )
-    h = data["harnesses"]["codex"]
     credential = Path(
         ask(
             "Dedicated Codex profile",
@@ -328,13 +472,33 @@ def guided(base, data, ask):
     require(version.returncode == 0, 400, "unknown_version", "Codex version check failed.")
     match = re.fullmatch(r"codex-cli ([0-9]+\.[0-9]+\.[0-9]+(?:[-.][\w.-]+)?)", version.stdout.strip())
     require(match, 400, "unknown_version", "Check the Codex CLI version.")
-    model = ask("Default model ID", h["default_model"] if "<" not in h["default_model"] else "")
-    efforts = ask(
-        "Comma-separated efforts, default first", h.get("default_reasoning_effort", "medium")
-    ).split(",")
+    print("Use the exact CLI model IDs, including capitalization. Display names can differ.")
+
+    def ask_efforts(name):
+        # An unfinished installation can still have the old template's placeholder
+        # and effort. Only reuse settings for a model already configured by name.
+        previous = h.get("models", {}).get(name)
+        default = CODEX_DEFAULT_EFFORT
+        if previous is not None:
+            default = previous.get("default_effort") or h.get("default_reasoning_effort", default)
+            default = ",".join([default, *(e for e in previous.get("efforts", []) if e != default)])
+        return ask("Comma-separated efforts, default first", default).split(",")
+
+    # Keep the on-disk placeholder until guided qualification is approved.
+    first_setup = h["default_model"].startswith("<")
+    model = ask("Default model ID", CODEX_DEFAULT_MODEL if first_setup else h["default_model"])
+    efforts = ask_efforts(model)
     models = {model: {"efforts": efforts, "default_effort": efforts[0]}}
+    if not first_setup:
+        for previous in h.get("models", {}):
+            if previous in (model, h["default_model"]) or previous.startswith("<"):
+                continue
+            extra = ask("Additional model ID (type skip to remove)", previous)
+            if extra.lower() != "skip":
+                values = ask_efforts(extra)
+                models[extra] = {"efforts": values, "default_effort": values[0]}
     while extra := ask("Additional model ID (Enter to finish)"):
-        values = ask("Comma-separated efforts, default first", "medium").split(",")
+        values = ask_efforts(extra)
         models[extra] = {"efforts": values, "default_effort": values[0]}
     require(
         all(
@@ -349,19 +513,34 @@ def guided(base, data, ask):
     from .services.contracts import tokenizer
 
     for name, record in models.items():
-        codec = ask(
-            f"Verified tokenizer for {name} (o200k_base or cl100k_base, Enter to disable token limits)"
-        )
+        previous = h.get("models", {}).get(name, {}).get("tokenizer")
+        if previous:
+            codec = ask(f"Verified tokenizer for {name} (type skip to disable token limits)", previous)
+            if codec.lower() == "skip":
+                codec = ""
+        else:
+            codec = ask(
+                f"Verified tokenizer for {name} (o200k_base or cl100k_base, Enter to disable token limits)"
+            )
         if codec:
             tokenizer(codec)
             record["tokenizer"] = codec
-    image = ask("Image generator ID to test (Enter to skip image generation)")
+    saved_image = h.get("image_generator")
+    image_default = saved_image or ("skip" if not first_setup else CODEX_DEFAULT_IMAGE)
+    if image_default.startswith("<"):
+        image_default = CODEX_DEFAULT_IMAGE
+    image = ask("Verified image generator ID (type skip for text only)", image_default)
+    if image.lower() == "skip":
+        image = ""
     require(not image or re.fullmatch(r"[a-zA-Z0-9_.-]+", image), param="image_generator")
     if image and "provider_default" not in efforts:
         efforts.append("provider_default")
-    print(
-        "These tests send multiple live requests per model, plus interaction and vision checks. Images use additional capacity."
-    )
+        print(f"Image generation also requires testing {model} with provider_default effort.")
+    print("These tests send multiple live requests per model, plus interaction and vision checks.")
+    if image:
+        print(
+            "Includes a real image generation test using additional capacity. Codex controls the generator."
+        )
     require(ask("Type test to run qualification") == "test", 400, "cancelled", "Qualification cancelled.")
     if not launcher.exists():
         atomic(launcher, source.read_bytes())
@@ -390,6 +569,7 @@ def guided(base, data, ask):
             {
                 "version": match[1],
                 "models": models,
+                "declared_image_generator": image or None,
                 "results": evidence,
                 "text_features": reports[CODEX]["features"],
             },

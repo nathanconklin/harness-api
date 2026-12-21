@@ -1,6 +1,7 @@
 """Session-bound browser access to a narrow subset of the management API."""
 
 import hmac
+import math
 import re
 import secrets
 from pathlib import Path
@@ -8,13 +9,17 @@ from pathlib import Path
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse
 
-from ..common import digest, fields, require
-from ..services.local_dashboard import PROOF, READS, ROOT, LocalDashboard, check_local
+from .. import application_key
+from ..common import Fault, digest, fields, require
+from ..services.local_dashboard import PROOF, READS, ROOT, LocalDashboard, check_local, check_transport
 from .inference import body
 
 router = APIRouter()
 LOCAL = ("/dashboard/local/status", "/dashboard/local/challenge", "/dashboard/local/enroll")
+LAUNCHER = "x-harness-local-dashboard"
+REVEAL = ROOT + "/client-key/reveal"
 COOKIE = "__Host-harness"
+CODE_LIFETIME = 300
 LIFETIME = 8 * 3600
 PUBLIC = {
     "/dashboard": "index.html",
@@ -29,12 +34,14 @@ REVIEW = re.compile(r"/v1/harness/runs/run_[a-f0-9]{32}/recovery")
 
 
 class Pairing:
-    """Only digests survive requests. A supervisor restart invalidates all browser sessions."""
+    """Pairing codes, browser sessions and local control access live for one supervisor."""
 
     def __init__(self, svc, enrollment=None):
         self.local = LocalDashboard(svc, enrollment)
         self.svc = svc
         self.clock = svc.db.clock
+        self.launcher = None
+        self.code_key = secrets.token_bytes(32)
         self.codes = {}
         self.sessions = {}
         self.failures = {}
@@ -45,7 +52,15 @@ class Pairing:
                 if v[0] <= self.clock.mono():
                     del table[k]
 
-    def issue(self, who):
+    def enable_launcher(self, kid):
+        # Only the terminal that starts the private listener sets this identity.
+        self.launcher = (kid, secrets.token_urlsafe(32))
+
+    def display_code(self, nonce):
+        # Authorized terminals can reproduce the same code without storing it in cleartext.
+        return hmac.digest(self.code_key, nonce, "sha256")[:6].hex().upper()
+
+    def issue(self, who, *, reuse=False):
         who.need("dashboard:read", "conversations:read")
         self.expire()
         require(
@@ -54,13 +69,20 @@ class Pairing:
             "private_only",
             "Dashboard requires private access.",
         )
-        for key, (_, kid) in list(self.codes.items()):
+        now = self.clock.mono()
+        for key, (expires, kid, nonce) in list(self.codes.items()):
             if kid == who.kid:
+                if reuse and expires > now:
+                    return dict(code=self.display_code(nonce), expires_in=math.ceil(expires - now))
                 del self.codes[key]
-        code = secrets.token_hex(6).upper()
-        self.codes[digest(code)] = (self.clock.mono() + 300, who.kid)
+        while True:
+            nonce = secrets.token_bytes(16)
+            code = self.display_code(nonce)
+            if digest(code) not in self.codes:
+                break
         self.svc.db.audit(who.kid, "dashboard.pair")
-        return dict(code=code, expires_in=300)
+        self.codes[digest(code)] = (now + CODE_LIFETIME, who.kid, nonce)
+        return dict(code=code, expires_in=CODE_LIFETIME)
 
     def redeem(self, peer, code):
         self.expire()
@@ -84,6 +106,19 @@ class Pairing:
         same = bool(
             origin and headers.get("host") and headers.getlist("origin") == ["https://" + headers["host"]]
         )
+        if LAUNCHER in headers:
+            check_local(self.svc.cfg.server, scope, headers)
+            require(
+                self.launcher is not None
+                and headers.getlist(LAUNCHER) == ["1"]
+                and PROOF not in headers
+                and "cookie" not in headers
+                and (same or headers.getlist("sec-fetch-site") == ["same-origin"]),
+                403,
+                "launcher_only",
+                "Use the launcher on this computer or pair this browser.",
+            )
+            return self.browser_access(scope, headers, *self.launcher)
         if PROOF in headers or path in LOCAL:
             check_local(self.svc.cfg.server, scope, headers)
             if PROOF in headers:
@@ -95,7 +130,7 @@ class Pairing:
                 )
                 challenge = self.local.verify(headers[PROOF], path)
                 who = self.local.identity(challenge.public_key)
-                scope.setdefault("state", {})["local_browser"] = True
+                scope.setdefault("state", {})["browser_mode"] = "local"
                 return True, who
             require(
                 method == "POST" and headers.get("content-type", "").split(";")[0] == "application/json"
@@ -120,28 +155,42 @@ class Pairing:
         if path == LOGIN and method == "POST":
             require(headers.get("content-type", "").split(";")[0] == "application/json")
             return True, None
-        require(
-            (method == "GET" and (path in READS or REVIEW.fullmatch(path)))
-            or (method == "POST" and (path == "/dashboard/logout" or CONTROL.fullmatch(path))),
-            403,
-            "forbidden",
-            "Dashboard access only.",
-        )
         self.expire()
         sid = digest(token or "")
         session = self.sessions.get(sid)
         require(session, 401, "session_expired", "Pair this browser again.")
         _, kid, csrf = session
+        return self.browser_access(scope, headers, kid, csrf, sid)
+
+    def browser_access(self, scope, headers, kid, csrf, sid=None):
+        path, method = scope["path"], scope["method"]
+        require(
+            (method == "GET" and (path in READS or REVIEW.fullmatch(path)))
+            or (
+                method == "POST"
+                and (
+                    CONTROL.fullmatch(path)
+                    or (sid and path == "/dashboard/logout")
+                    or (sid is None and path == REVEAL)
+                )
+            ),
+            403,
+            "forbidden",
+            "Dashboard access only.",
+        )
         who = self.svc.auth.current(kid)
         who.need("dashboard:read", "conversations:read")
         if method == "POST":
             require(
-                hmac.compare_digest(headers.get("x-csrf-token", "").encode(), csrf.encode()),
+                len(headers.getlist("x-csrf-token")) == 1
+                and hmac.compare_digest(headers["x-csrf-token"].encode(), csrf.encode()),
                 403,
                 "csrf",
                 "Refresh the dashboard.",
             )
-        scope.setdefault("state", {}).update(browser_session=sid, csrf=csrf)
+        scope.setdefault("state", {}).update(
+            browser_mode="paired" if sid else "launcher", browser_session=sid, csrf=csrf
+        )
         return True, who
 
 
@@ -162,6 +211,41 @@ async def assets(request: Request):
 @router.post(ROOT + "/pair")
 async def pair(request: Request):
     return request.app.state.pairing.issue(request.state.who)
+
+
+@router.post(ROOT + "/pair/current")
+async def current_pair(request: Request):
+    return request.app.state.pairing.issue(request.state.who, reuse=True)
+
+
+@router.post(REVEAL)
+async def reveal_key(request: Request):
+    pairing = request.app.state.pairing
+    who = request.state.who
+    mode = getattr(request.state, "browser_mode", None)
+    require(
+        pairing.launcher
+        and who.kid == pairing.launcher[0]
+        and mode in (None, "launcher")
+        and "cookie" not in request.headers,
+        403,
+        "launcher_only",
+        "Use the local launcher dashboard.",
+    )
+    if mode is None:
+        # The authenticated terminal uses the same loopback listener without a browser Origin.
+        check_transport(pairing.svc.cfg.server, request.scope, request.headers)
+    with pairing.svc.db.tx():
+        who = pairing.svc.auth.current(who.kid)
+        who.need("dashboard:read", "conversations:read")
+        try:
+            token = application_key.reveal(pairing.svc.auth, who.owner)
+        except (Fault, OSError):
+            raise Fault(
+                409, "key_unavailable", "Application key unavailable. Check .env and key setup."
+            ) from None
+        pairing.svc.db.audit(who.kid, "application_key.reveal")
+    return {"api_key": token}
 
 
 @router.post(LOGIN)
@@ -195,9 +279,9 @@ async def enroll(request: Request):
 
 @router.get("/dashboard/session")
 async def session(request: Request):
-    if getattr(request.state, "local_browser", False):
+    if request.state.browser_mode == "local":
         return {"mode": "local"}
-    return {"mode": "paired", "csrf": request.state.csrf}
+    return {"mode": request.state.browser_mode, "csrf": request.state.csrf}
 
 
 @router.post("/dashboard/logout")

@@ -90,6 +90,7 @@ class Gate:
             )
             if not browser:
                 who = svc.auth.verify(headers.getlist("authorization"), peer, certificate)
+                who.check_endpoint(scope["method"], scope["path"])
             scope.setdefault("state", {})["who"] = who
             for name in (
                 "idempotency-key",

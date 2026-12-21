@@ -74,6 +74,7 @@ def test_settings(env, model):
     assert post(c, cid).status_code == 200
     actions = svc.router.registry.commands
     assert actions[0][1] == actions[2][1]
+    assert actions[0][1]["reasoning_effort"] == ("xhigh" if model == CODEX else "provider_default")
     assert actions[1][1] == dict(underlying_model=name + "-alt", reasoning_effort="high")
     current = c.get(sid(cid)).json()
     bad = post(c, cid, harness={"reasoning_effort": "medium"}, reasoning={"effort": "high"})

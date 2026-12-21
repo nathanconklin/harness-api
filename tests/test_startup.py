@@ -19,13 +19,15 @@ import yaml
 from test_cli_adapter import Controller
 from test_tls import connect
 
-from harness_api import startup, startup_setup
+from harness_api import application_key, startup, startup_setup
 from harness_api.adapters import Registry, hash_file
 from harness_api.adapters.cli import CodexCLI
+from harness_api.adapters.diagnostics import FAILURE_FILE, verification
 from harness_api.adapters.probe import startup_check
 from harness_api.common import Clock, Fault
-from harness_api.config import CODEX, Harness, Model
+from harness_api.config import CODEX, IMAGE, Harness, Model
 from harness_api.platforms import relay
+from harness_api.security import generate_key
 from harness_api.storage import Store
 from harness_api.terminal import render
 
@@ -91,7 +93,7 @@ def live(tmp_path, deployment, monkeypatch):
 
     class CheckChannel(Controller):
         async def send(self, data):
-            if data["op"] == "submit" and not self.driver.tools:
+            if data["op"] == "submit" and self.driver.route != IMAGE and not self.driver.tools:
                 marker = re.search(r"HARNESS_OK_[0-9a-f]{16}", data["text"])[0]
                 self.reply = marker if state.result == "ok" else state.result
             await super().send(data)
@@ -125,15 +127,94 @@ def test_one_disposable_confirmed_turn(live, result, monkeypatch):
     if result == "hang":
         timeout = asyncio.timeout
         monkeypatch.setattr(asyncio, "timeout", lambda seconds: timeout(0.1 if seconds == 60 else seconds))
-    error = TimeoutError if result == "hang" else Fault
-    with contextlib.nullcontext() if result == "ok" else pytest.raises(error):
+    with contextlib.nullcontext() if result == "ok" else pytest.raises(Fault) as error:
         asyncio.run(startup_check(registry, effective))
+    if result == "hang":
+        assert error.value.code == "codex_reply_timeout"
+        assert "60s" in error.value.message
     (channel,) = live.channels
     assert len(channel.lines) == 1 and "harness_progress" not in channel.lines[0]
     assert channel.sent[0] == {"op": "configure", "tools": []}
+    assert not any("direct_only_tool_namespaces" in arg for arg in channel.argv)
     assert "text" in channel.argv and 'model_reasoning_effort="medium"' in channel.argv
     assert channel.process.returncode == 0 and not channel.driver.workspace.parent.exists()
     assert not list(live.cfg.runtime_root.iterdir())
+
+
+@pytest.mark.parametrize("stalled", ["PtyReady", "SessionStart", "UserPromptSubmit"])
+def test_startup_identifies_missing_editor_or_hook(live, stalled, monkeypatch, capsys):
+    receive = Controller.receive
+
+    async def stall(self):
+        event = await receive(self)
+        if event["event"] == stalled:
+            await asyncio.Event().wait()
+        return event
+
+    monkeypatch.setattr(Controller, "receive", stall)
+    timeout = asyncio.timeout
+    monkeypatch.setattr(
+        asyncio, "timeout", lambda seconds: timeout(0.15 if seconds == live.cfg.limits.startup else seconds)
+    )
+    with pytest.raises(Fault) as error:
+        asyncio.run(
+            startup_check(Registry(live.cfg), dict(underlying_model="text", reasoning_effort="medium"))
+        )
+    (channel,) = live.channels
+    terminal = stalled == "PtyReady"
+    assert len(channel.lines) == (0 if terminal else 1)
+    assert error.value.code == ("codex_terminal_timeout" if terminal else "codex_hook_timeout")
+    step = "terminal readiness" if terminal else stalled
+    assert step in error.value.message and "limit" in error.value.message
+    output = capsys.readouterr().out
+    assert step in output and "HARNESS_OK_" not in output
+    assert channel.process.returncode == 0 and not channel.driver.workspace.parent.exists()
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (TimeoutError("private"), "Startup operation timed out"),
+        (subprocess.TimeoutExpired("private", 15), "Codex version check timed out"),
+        (ssl.SSLError("private"), "Local HTTPS check failed"),
+        (Fault(504, "codex_hook_timeout", "Waiting for SessionStart"), "SessionStart"),
+    ],
+)
+def test_startup_separates_codex_and_tls_errors(monkeypatch, error, expected):
+    monkeypatch.setattr(startup, "profile", lambda: "wsl2")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(startup, "launch", Mock(side_effect=error))
+    with pytest.raises(SystemExit) as exc:
+        startup.start("config")
+    assert expected in str(exc.value) and "private" not in str(exc.value)
+    assert ("Local HTTPS" in str(exc.value)) == isinstance(error, ssl.SSLError)
+
+
+@pytest.mark.parametrize(
+    "status,code", [(None, "https_timeout"), (401, "dashboard_access"), (503, "https_status")]
+)
+def test_dashboard_discovery_errors_are_local_and_sanitized(monkeypatch, status, code):
+    request = httpx.Request("GET", "https://localhost/private-path")
+    if status is None:
+        error = httpx.ReadTimeout("private", request=request)
+    else:
+        error = httpx.HTTPStatusError("private", request=request, response=httpx.Response(status))
+    monkeypatch.setattr(startup, "discover", AsyncMock(side_effect=error))
+    with pytest.raises(Fault) as exc:
+        asyncio.run(startup.terminal(None, None, ""))
+    assert exc.value.code == code and "private-path" not in exc.value.message
+
+
+def test_dashboard_wait_deadline_is_separate_from_tls(monkeypatch):
+    monkeypatch.setattr(startup, "discover", AsyncMock())
+    board = SimpleNamespace(run_async=asyncio.Event().wait)
+    monkeypatch.setattr(startup, "Dashboard", Mock(return_value=board))
+    timeout = asyncio.timeout
+    monkeypatch.setattr(asyncio, "timeout", lambda seconds: timeout(0.01))
+    with pytest.raises(Fault) as exc:
+        asyncio.run(startup.terminal(None, None, ""))
+    assert exc.value.code == "terminal_timeout"
 
 
 def test_simulation_and_changed_qualification_never_prompt(live):
@@ -202,11 +283,36 @@ def session(live, monkeypatch):
     monkeypatch.setattr(startup, "notify", notice)
 
     class TestDashboard(startup.Dashboard):
+        def paint(self):
+            super().paint()
+            if self.pairing:
+                self.code_visible.set()
+
         async def run_async(self):
+            self.code_visible = asyncio.Event()
+
             async def pilot(ui):
                 await asyncio.wait_for(live.ready.wait(), 3)
                 assert self.data is not None
                 assert "X-Harness-Startup" not in self.api.headers
+                await asyncio.wait_for(self.code_visible.wait(), 2)
+                assert self.pairing[0] in self.board.render().plain
+                if getattr(live, "check_reveal", False):
+                    token = application_key.read_env(live.cfg.project_root / ".env")[1]
+                    assert token and token not in self.board.render().plain
+                    await ui.press("k")
+                    assert token in self.board.render().plain
+                    await ui.press("k")
+                    assert token not in self.board.render().plain
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=live.app),
+                    base_url="https://localhost:9443",
+                    headers={"X-Harness-Local-Dashboard": "1", "Sec-Fetch-Site": "same-origin"},
+                ) as browser:
+                    session = await browser.get("/dashboard/session")
+                    assert session.json()["mode"] == "launcher"
+                    assert (await browser.get("/v1/harness/dashboard")).is_success
+                    assert not browser.cookies
                 if self.attached:
                     assert "q Detach" in render(self.data, 0, self.dashboard_url, attached=True).plain
                 assert (await self.api.get("models")).status_code == 200
@@ -251,8 +357,30 @@ def test_terminal_owns_server_and_immediate_restart(session, key):
     assert len(session.channels) == 2
 
 
+def test_launcher_imports_existing_client_key_once(session, monkeypatch):
+    session.check_reveal = True
+    token = generate_key()
+    application_key.write_env(session.cfg.project_root / ".env", None, token)
+    confirm = Mock(return_value="yes")
+    monkeypatch.setattr(startup, "ask", confirm)
+    for _ in range(2):
+        session.ready = asyncio.Event()
+        asyncio.run(startup.lifetime(session.cfg, session.key_path))
+    confirm.assert_called_once()
+    assert token not in confirm.call_args.args[0]
+
+
+def test_interrupt_application_key_import_before_live_check(session, monkeypatch):
+    application_key.write_env(session.cfg.project_root / ".env", None, generate_key())
+    monkeypatch.setattr(startup, "ask", Mock(side_effect=Fault(400, "cancelled", "Setup cancelled.")))
+    with pytest.raises(Fault, match="Setup cancelled"):
+        asyncio.run(startup.lifetime(session.cfg, session.key_path))
+    assert not session.channels and not session.events
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL dashboard credential")
 def test_attached_dashboard_reuses_ready_server_and_detaches(session, monkeypatch):
+    session.check_reveal = True
     marker = session.key_path.with_name("launcher.pid")
 
     class OwnerAndViewer(startup.Dashboard):
@@ -302,9 +430,10 @@ def test_launch_elects_one_owner_before_setup(tmp_path, monkeypatch):
     fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        monkeypatch.setenv("HARNESS_QUALIFY", "1")
-        with pytest.raises(Fault, match="before requalifying"):
-            startup.launch(path)
+        for mode in ("1", "image"):
+            monkeypatch.setenv("HARNESS_QUALIFY", mode)
+            with pytest.raises(Fault, match="before requalifying"):
+                startup.launch(path)
         monkeypatch.delenv("HARNESS_QUALIFY")
         monkeypatch.setattr(startup.time, "sleep", lambda _: marker.write_text(str(os.getpid())))
         startup.launch(path)
@@ -353,6 +482,125 @@ def test_failed_check_never_listens(session):
     Store(session.cfg, Clock(), supervisor=True).close()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL private storage")
+def test_private_failure_replaced_and_cleared_on_success(session, monkeypatch, capsys):
+    target = session.key_path.parent / FAILURE_FILE
+    previous = target.with_name("unrelated")
+    previous.write_text("keep")
+    target.symlink_to(previous)
+    receive = Controller.receive
+
+    async def terminate(self):
+        event = await receive(self)
+        if event["event"] == "tool":
+            # A startup check has no tools. Insert the controller notice
+            # between UserPromptSubmit and the completion of the original turn.
+            await self.stop()
+            return dict(event="secondary_start_blocked", session_id="private-id", message="private-reply")
+        if event["event"] == "Stop":
+            if session.result == "interrupt":
+                self.driver.screen.stream.feed(b"\r\n429 too many requests private-url")
+                event["event"] = "Interrupt"
+            elif session.result == "stale":
+                event = dict(
+                    event="rejected",
+                    hook="Stop",
+                    turn_match=False,
+                    session_match=True,
+                    reason="wrong_turn",
+                    message="private-reply",
+                    source="private-source",
+                )
+        return event
+
+    monkeypatch.setattr(Controller, "receive", terminate)
+    for result, code in [("interrupt", "codex_interrupted"), ("stale", "turn_mismatch")]:
+        session.result = result
+        with pytest.raises(Fault) as error:
+            asyncio.run(startup.lifetime(session.cfg, session.key_path))
+        assert error.value.code == code
+        assert session.requests == [] and "listening" not in session.events
+        assert previous.read_text() == "keep" and not target.is_symlink()
+        assert target.stat().st_mode & 0o777 == 0o600
+        raw = target.read_text()
+        report = json.loads(raw)
+        output = capsys.readouterr().out
+        assert report["check"] == "startup" and report["error"] == code
+        assert report["last_success"] == "UserPromptSubmit"
+        assert "Last confirmed step was UserPromptSubmit" in output and FAILURE_FILE in output
+        channel = session.channels[-1]
+        assert len(channel.lines) == 1 and channel.process.returncode == 0
+        assert not any(
+            key in raw + output + error.value.message
+            for key in (
+                channel.session,
+                channel.turn,
+                "HARNESS_OK_",
+                "private-url",
+                "private-reply",
+                "private-id",
+                "private-source",
+                "untrusted private screen",
+                os.environ["HARNESS_API_KEY"],
+            )
+        )
+        events = report["events"]
+        assert [e["event"] for e in events[:-1]] == [
+            "TerminalReady",
+            "SessionStart",
+            "UserPromptSubmit",
+            "secondary_start_blocked",
+        ]
+        assert set(events[-2]) == {"event", "elapsed_ms"}
+        times = [e["elapsed_ms"] for e in events] + [report["elapsed_ms"]]
+        assert times == sorted(times)
+        if result == "interrupt":
+            assert report["hint"] == "codex_capacity"
+            assert events[-1]["event"] == "Interrupt" and events[-1]["turn_match"]
+        else:
+            assert report["hint"] is None
+            assert events[-1]["hook"] == "Stop" and events[-1]["reason"] == "wrong_turn"
+            assert events[-1]["session_match"] and not events[-1]["turn_match"]
+    session.result = "ok"
+    asyncio.run(startup.lifetime(session.cfg, session.key_path))
+    assert "ready" in session.events and not target.exists()
+    assert len(session.channels[-1].lines) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL private storage")
+def test_diagnostics_are_bounded_and_do_not_mask_failure(live, tmp_path, monkeypatch, capsys):
+    target = tmp_path / FAILURE_FILE
+    failure = Fault(502, "codex_hook_rejected", "sensitive message")
+    with pytest.raises(Fault) as error, verification(live.cfg, tmp_path, "qualification") as trace:
+        for _ in range(80):
+            trace.observe(
+                {"event": "tool", "name": "sensitive tool", "arguments": {"sensitive": "input"}}, None, None
+            )
+        trace.observe(
+            {
+                "event": "rejected",
+                "hook": "sensitive hook",
+                "reason": "sensitive reason",
+                "session_match": "sensitive",
+            },
+            None,
+            None,
+        )
+        raise failure
+    assert error.value is failure
+    data = target.read_text()
+    assert "sensitive" not in data + capsys.readouterr().out
+    assert len(json.loads(data)["events"]) == 32
+    monkeypatch.setattr(
+        "harness_api.adapters.diagnostics.atomic", Mock(side_effect=OSError("private location"))
+    )
+    with pytest.raises(Fault) as error, verification(live.cfg, tmp_path, "startup"):
+        raise failure
+    assert error.value is failure
+    output = capsys.readouterr().out
+    assert "Could not save" in output and "private location" not in output
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL terminal hangup")
 def test_terminal_close_checkpoints_a_served_request(session):
     session.exit = "hangup"
@@ -378,6 +626,8 @@ def test_foreground_startup_gate(env):
     token = {"X-Harness-Startup": "local-readiness"}
     assert api.get("/v1/models").status_code == 503
     assert api.get("/dashboard").status_code == 503
+    assert api.get("/dashboard/session", headers={"X-Harness-Local-Dashboard": "1"}).status_code == 503
+    assert api.post("/v1/harness/dashboard/pair/current", headers=token).status_code == 503
     assert api.post("/v1/responses", headers=token, json={"input": "no"}).status_code == 503
     assert api.get("/v1/models", headers=token).status_code == 200
     assert api.get("/v1/models", headers={**token, "Authorization": "wrong"}).status_code == 401
@@ -459,7 +709,8 @@ def test_private_setup_is_restartable_and_does_not_attest(live, tmp_path, monkey
 
     async def enroll():
         async with app.router.lifespan_context(app):
-            key, effective = startup_setup.dashboard_key(app.state.runs, key_path)
+            key, kid, effective = startup_setup.dashboard_key(app.state.runs, key_path)
+            assert app.state.runs.auth.current(kid).kid == kid
             assert effective == {"underlying_model": "text", "reasoning_effort": "medium"}
             assert key not in path.read_text() and key_path.read_text() == key
             assert startup_setup.dashboard_key(app.state.runs, key_path)[0] == key
@@ -470,6 +721,38 @@ def test_private_setup_is_restartable_and_does_not_attest(live, tmp_path, monkey
         p.stat().st_mode & 0o077 == 0 for p in [path, key_path, cfg.verifier_secret, cfg.server.private_key]
     )
     assert startup_setup.configure(path)[0] == cfg
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL filesystem")
+def test_packaged_controller_change_prompts_review_before_replacing_pins(live, tmp_path, monkeypatch):
+    monkeypatch.setattr("harness_api.config.profile", lambda: "wsl2")
+    monkeypatch.delenv("HARNESS_QUALIFY", raising=False)
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    packaged = tmp_path / "share/harness-api/codex-cli-linux.py"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text("# new controller")
+    base = tmp_path / "installation"
+    base.mkdir(mode=0o700)
+    path = base / "harness.yaml"
+    data = live.cfg.model_dump(mode="json")
+    data["execution_profile"] = "auto"
+    previous = "a" * 64
+    data["isolation"].update(
+        launcher={"wsl2": str(base / "bin" / ("codex-cli-" + previous[:16] + ".py"))},
+        launcher_sha256={"wsl2": previous},
+    )
+    path.write_text(yaml.safe_dump(data))
+    before = path.read_bytes()
+    wizard = Mock(side_effect=Fault(400, "declined", "Declined"))
+    monkeypatch.setattr(startup_setup, "setup_route", wizard)
+    with pytest.raises(Fault, match="Declined"):
+        startup_setup.configure(path)
+    wizard.assert_called_once_with(base, data, True)
+    assert path.read_bytes() == before
+    data["isolation"]["launcher"]["wsl2"] = str(base / "bin" / "custom.py")
+    path.write_text(yaml.safe_dump(data))
+    startup_setup.configure(path)
+    assert wizard.call_count == 1
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL profile permissions")
@@ -643,11 +926,14 @@ def test_public_certificate_and_private_dashboard(live, tmp_path, revoked, monke
                     "/dashboard/local/enroll",
                     "/v1/harness/dashboard",
                     "/v1/harness/dashboard/pair",
+                    "/v1/harness/dashboard/pair/current",
+                    "/v1/harness/dashboard/client-key/reveal",
                     "/v1/harness/dashboard/history",
                 ]:
                     assert (await api.get(path)).status_code == 404
                 for name, value in [
                     ("host", "localhost"),
+                    ("x-harness-local-dashboard", "1"),
                     ("cookie", "session=bogus"),
                     ("X-Forwarded-For", "127.0.0.1"),
                 ]:
@@ -697,8 +983,10 @@ def test_dashboard_owns_both_listeners(session, tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL host")
-@pytest.mark.parametrize("accept", [False, True])
-def test_guided_evidence_needs_review(live, tmp_path, monkeypatch, accept):
+@pytest.mark.parametrize(
+    "selection", ["decline", "skip", "saved", "defaults", "image_failed", "custom", "hook_failure"]
+)
+def test_guided_evidence_needs_review(live, tmp_path, monkeypatch, selection):
     from harness_api import qualification
     from harness_api.config import Settings
 
@@ -714,20 +1002,36 @@ def test_guided_evidence_needs_review(live, tmp_path, monkeypatch, accept):
     data = live.cfg.model_dump(mode="json")
     data["execution_profile"] = "auto"
     data["isolation"]["qualification"] = None
+    existing = selection == "saved"
+    accept = selection != "decline"
+    if not existing:
+        # Simulate the old, unfinished template left on disk after a failed check.
+        data["harnesses"]["codex"].update(
+            default_model="<CODEX_MODEL>",
+            image_generator="<VERIFIED_IMAGE_GENERATOR>",
+            default_reasoning_effort="medium",
+            models={"<CODEX_MODEL>": {"efforts": ["medium"], "default_effort": "medium"}},
+        )
     answers = iter(
         [
             str(Path(sys.executable).resolve()),
             str(live.credential),
             "yes",
-            "text",
-            "medium",
+            "alternate" if selection == "custom" else "",
+            "",
+            "second",
             "",
             "",
             "",
+            "",
+            {"skip": "SKIP", "custom": "other-image"}.get(selection, ""),
             "test",
             "approve" if accept else "cancel",
         ]
     )
+
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+
     monkeypatch.setattr(
         qualification.subprocess,
         "run",
@@ -743,17 +1047,182 @@ def test_guided_evidence_needs_review(live, tmp_path, monkeypatch, accept):
     monkeypatch.setattr(
         "harness_api.services.parsing.isolated", AsyncMock(return_value={"test.csv.txt": b"first\tsecond"})
     )
-    monkeypatch.setattr(qualification, "probe", AsyncMock(return_value={"native_resume": True}))
+
+    async def probe(cfg, args):
+        if selection == "hook_failure":
+            args.trace.observe(
+                {"event": "rejected", "reason": "duplicate_submit", "hook": "UserPromptSubmit"}, None, None
+            )
+            raise Fault(502, "codex_duplicate_submit", "duplicate")
+        if args.image and selection == "image_failed":
+            raise Fault(502, "image_failed", "Image test failed.")
+        if args.image:
+            return {"turns": 1, "image_bytes": 1024}
+        return {"native_resume": True}
+
+    probes = AsyncMock(side_effect=probe)
+    monkeypatch.setattr(qualification, "probe", probes)
     monkeypatch.setattr(qualification, "interaction_test", AsyncMock())
     monkeypatch.setattr(qualification, "vision_test", AsyncMock(side_effect=TimeoutError()))
+    if selection == "hook_failure":
+        with pytest.raises(Fault, match="duplicate"):
+            qualification.guided(base, data, startup_setup.ask)
+        failure = json.loads((folder / FAILURE_FILE).read_text())
+        assert failure["check"] == "qualification" and failure["codex_version"] == "0.179.0"
+        assert failure["events"][-1]["reason"] == "duplicate_submit"
+        assert probes.await_count == 1 and not list(folder.glob("qualification*.json"))
+        return
     with contextlib.nullcontext() if accept else pytest.raises(Fault, match="No qualification"):
-        qualification.guided(base, data, lambda *a: next(answers))
+        qualification.guided(base, data, startup_setup.ask)
     if accept:
         cfg = Settings.model_validate(data)
-        report = Registry(cfg).reports[CODEX]
+        registry = Registry(cfg)
+        report = registry.reports[CODEX]
+        expected = "medium" if existing else "xhigh"
+        model = {"saved": "text", "custom": "alternate"}.get(selection, "gpt-6.3-astra")
+        image = {"saved": None, "skip": None, "custom": "other-image"}.get(selection, "gpt-image-2")
+        h = cfg.harnesses["codex"]
+        assert (h.default_model, h.default_reasoning_effort, h.image_generator) == (model, expected, image)
+        assert report["models"] == {
+            model: [expected, "provider_default"] if image else [expected],
+            "second": ["xhigh"],
+        }
+        assert sum(call.args[1].image for call in probes.await_args_list) == int(bool(image))
+        assert registry.available(CODEX)
+        assert registry.available(IMAGE) == bool(image and selection != "image_failed")
+        if selection == "image_failed":
+            assert report["evidence"]["image"] == "image_failed"
         assert report["live_verified"] and "image_input" not in report["features"]
         assert "client_tools" in report["features"] and not report["internet_permitted"]
         cfg.isolation.memory_mib += 1
         assert not Registry(cfg).available(CODEX)
     else:
         assert not list(folder.glob("qualification*.json"))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL launcher")
+@pytest.mark.parametrize(
+    "case", ["accept", "decline", "cancel", "failed", "stale", "controller", "changed"]
+)
+def test_qualify_image_alone_preserves_text(live, tmp_path, monkeypatch, case):
+    from harness_api import qualification
+    from harness_api.adapters import qualification_identity
+    from harness_api.adapters.diagnostics import IMAGE_FAILURE_FILE
+    from harness_api.config import Settings, load_config
+
+    monkeypatch.setattr("harness_api.config.profile", lambda: "wsl2")
+    monkeypatch.setattr(CodexCLI, "profiles", {"wsl2"})
+    monkeypatch.setenv("HARNESS_QUALIFY", "image")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    source = tmp_path / "share/harness-api/codex-cli-linux.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("# reviewed controller")
+    source.chmod(0o700)
+    cfg = live.cfg
+    cfg.execution_profile = "wsl2"
+    cfg.isolation.launcher = {"wsl2": str(source)}
+    cfg.isolation.launcher_sha256 = {"wsl2": hash_file(source)}
+    h = cfg.harnesses["codex"]
+    h.executable = {"wsl2": str(Path(sys.executable))}
+    h.image_generator = "gpt-image-2"
+    h.image_orchestrator = "text"
+    h.models["text"].efforts.append("provider_default")
+    cfg = Settings.model_validate(cfg.model_dump(mode="json"))
+    approved = json.loads(cfg.isolation.qualification.read_bytes())[CODEX]
+    approved.update(
+        profile="wsl2",
+        launcher_sha256=hash_file(source),
+        models={"text": ["medium", "provider_default"]},
+        environment=qualification_identity(cfg),
+        evidence={"isolation": "passed", "image": "image_count"},
+    )
+    old_report = json.dumps({CODEX: approved}).encode()
+    cfg.isolation.qualification.write_bytes(old_report)
+    if case == "stale":
+        cfg.isolation.memory_mib += 1
+    if case == "controller":
+        source.write_text("# changed controller")
+    path = tmp_path / "harness.yaml"
+    original = yaml.safe_dump(cfg.model_dump(mode="json")).encode()
+    path.write_bytes(original)
+    monkeypatch.setattr(qualification, "provider_relay", lambda profile: contextlib.nullcontext())
+    monkeypatch.setattr(startup, "supervise", AsyncMock())
+    notify = Mock()
+    monkeypatch.setattr(startup, "notify", notify)
+    monkeypatch.setattr("harness_api.adapters.images.SETTLE_SECONDS", 0 if case == "failed" else 1)
+    monkeypatch.setattr("harness_api.adapters.images.POLL_SECONDS", 0.01)
+
+    stop = Controller.stop
+
+    async def finish(self):
+        assert self.driver.route == IMAGE
+        assert "image_gen.imagegen" in self.lines[0]
+        assert not Registry(load_config(path)).available(IMAGE)
+        if case == "failed":
+            self.reply = "QUOTA_EXCEEDED"
+            folder = self.driver.home / "generated_images" / self.session
+            (folder / (self.turn + ".png")).unlink()
+            log = self.driver.home / "sessions" / "2026" / "12" / "20"
+            log.mkdir(parents=True)
+            event = {
+                "type": "event_msg",
+                "payload": {
+                    "type": "image_generation_end",
+                    "status": "failed",
+                    "revised_prompt": "private text",
+                },
+            }
+            (log / f"rollout-test-{self.session}.jsonl").write_text(json.dumps(event) + "\n")
+        await stop(self)
+
+    monkeypatch.setattr(Controller, "stop", finish)
+
+    def confirm(prompt):
+        if "test" in prompt:
+            return "" if case == "cancel" else "test"
+        if case == "changed":
+            path.write_bytes(original + b"\n")
+        return "" if case == "decline" else "approve"
+
+    ask = Mock(side_effect=confirm)
+    monkeypatch.setattr(startup, "ask", ask)
+    if case == "accept":
+        startup.launch(path)
+        registry = Registry(load_config(path))
+        assert registry.available(IMAGE) and registry.available(CODEX)
+        assert registry.reports[CODEX] == approved
+        report = registry.reports[IMAGE]
+        assert report["image_generator"] == "gpt-image-2" and not report["internet_permitted"]
+        assert report["evidence"]["image"]["image_bytes"] > 0
+        assert report["evidence"]["image"]["collection"]["new_pngs"] == 1
+        notify.assert_called_once_with("qualified")
+    else:
+        with pytest.raises(Fault) as error:
+            startup.launch(path)
+        assert (
+            error.value.code
+            == {
+                "decline": "declined",
+                "cancel": "cancelled",
+                "failed": "codex_capacity",
+                "stale": "text_unqualified",
+                "controller": "text_unqualified",
+                "changed": "qualification_changed",
+            }[case]
+        )
+        assert path.read_bytes() == original + (b"\n" if case == "changed" else b"")
+        assert not list((tmp_path / "private").glob("qualification-*.json"))
+        if case == "failed":
+            log = (tmp_path / "private" / IMAGE_FAILURE_FILE).read_text()
+            diagnostic = json.loads(log)
+            assert diagnostic["error"] == "codex_capacity"
+            assert diagnostic["image"]["invocation"] == "failed"
+            assert diagnostic["image"]["new_pngs"] == 0
+            assert "private text" not in log and live.channels[0].session not in log
+        if case in {"stale", "controller"}:
+            ask.assert_not_called()
+    startup.supervise.assert_not_awaited()
+    assert len(live.channels) == int(case not in {"cancel", "controller", "stale"})
+    assert all(len(ch.lines) == 1 for ch in live.channels)
+    assert cfg.isolation.qualification.read_bytes() == old_report
+    assert not list(cfg.runtime_root.rglob("generated_images"))

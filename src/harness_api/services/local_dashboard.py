@@ -41,7 +41,7 @@ def local_origin(server):
     return "https://localhost" + (f":{server.port}" if server.port != 443 else "")
 
 
-def check_local(server, scope, headers):
+def check_transport(server, scope, headers):
     """Use the socket peer. Uvicorn is configured with proxy_headers=False."""
     peer = scope.get("client")
     try:
@@ -59,11 +59,21 @@ def check_local(server, scope, headers):
         and scope["scheme"] == "https"
         and loopback
         and not forwarded
-        and "authorization" not in headers
-        and headers.getlist("host") == [origin.removeprefix("https://")]
+        and headers.getlist("host") == [origin.removeprefix("https://")],
+        403,
+        "local_only",
+        "Use the local HTTPS dashboard or pair this browser.",
+    )
+
+
+def check_local(server, scope, headers):
+    check_transport(server, scope, headers)
+    require(
+        "authorization" not in headers
         and headers.getlist("sec-fetch-site") in ([], ["same-origin"])
         and (
-            headers.getlist("origin") == [origin] or (scope["method"] == "GET" and "origin" not in headers)
+            headers.getlist("origin") == [local_origin(server)]
+            or (scope["method"] == "GET" and "origin" not in headers)
         ),
         403,
         "local_only",

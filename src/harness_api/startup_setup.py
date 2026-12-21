@@ -7,14 +7,15 @@ import os
 import re
 import signal
 import sqlite3
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import yaml
 
-from .adapters import Registry
+from .adapters import Registry, hash_file
 from .common import Fault, require, uid
-from .config import CODEX, Loader, Settings, load_config
+from .config import CODEX, CODEX_DEFAULT_EFFORT, Loader, Settings, load_config
 from .platforms.wsl import require_native
 from .security import init_secret
 from .services.local_dashboard import local_origin
@@ -148,7 +149,9 @@ def setup_route(base, data, force=False):
     models = report["models"]
     model = ask("Default text model " + json.dumps(list(models)), next(iter(models)))
     require(model in models and models[model], 400, "unknown_model", QUALIFY)
-    effort = ask("Reasoning effort " + json.dumps(models[model]), models[model][0])
+    verified = models[model]
+    default = CODEX_DEFAULT_EFFORT if CODEX_DEFAULT_EFFORT in verified else verified[0]
+    effort = ask("Reasoning effort " + json.dumps(verified), default)
     data["isolation"].update(
         qualification=str(report_path),
         launcher={"wsl2": launcher},
@@ -174,7 +177,7 @@ def setup_route(base, data, force=False):
     require(registry.available(CODEX), 503, "not_qualified", registry.errors.get(CODEX, "") + " " + QUALIFY)
 
 
-def configure(path):
+def load_installation(path):
     path = Path(path).expanduser().resolve()
     base = path.parent
     private = base / "private"
@@ -217,6 +220,14 @@ def configure(path):
             "verifier_missing",
             "Restore the original verifier secret before opening this database.",
         )
+    return cfg
+
+
+def configure(path):
+    path = Path(path).expanduser().resolve()
+    base = path.parent
+    private = base / "private"
+    cfg = load_installation(path)
     if not cfg.server.certificate or str(cfg.server.certificate).startswith("<"):
         data = yaml.load(path.read_text(), Loader=Loader)
         setup_tls(private, data.setdefault("server", {}))
@@ -231,6 +242,19 @@ def configure(path):
     )
     harness = cfg.harnesses.get("codex")
     force = os.environ.get("HARNESS_QUALIFY") == "1"
+    pinned = Path(cfg.isolation.launcher.get("wsl2", ""))
+    packaged = Path(sys.prefix) / "share/harness-api/codex-cli-linux.py"
+    if (
+        not force
+        and harness
+        and harness.enabled
+        and pinned.parent == base / "bin"
+        and re.fullmatch(r"codex-cli-[0-9a-f]{16}\.py", pinned.name)
+        and packaged.is_file()
+        and cfg.isolation.launcher_sha256.get("wsl2") != hash_file(packaged)
+    ):
+        print("The packaged Codex controller changed. Review the new launcher before requalifying.")
+        force = True
     if harness and harness.enabled and (force or harness.default_model == "<CODEX_MODEL>"):
         data = yaml.load(path.read_text(), Loader=Loader)
         setup_route(base, data, force)
@@ -245,7 +269,7 @@ def configure(path):
 def check_key(svc, key):
     who = svc.auth.verify(["Bearer " + key], "local-terminal")
     who.need("models:read", "dashboard:read", "conversations:read")
-    return svc.router.settings(who, {"model": CODEX}, "chat")["effective"]
+    return key, who.kid, svc.router.settings(who, {"model": CODEX}, "chat")["effective"]
 
 
 def saved_key(server, path, *, allow_keyring=True):
@@ -280,18 +304,18 @@ def dashboard_key(svc, path):
     existing = svc.db.sql("SELECT 1 FROM owners").fetchone()
     key = saved_key(svc.cfg.server, path, allow_keyring=bool(existing))
     if key:
-        return key, check_key(svc, key)
+        return check_key(svc, key)
     if existing:
         key = ask("Existing local device API key (saved privately in WSL)", secret=True)
-        effective = check_key(svc, key)
+        checked = check_key(svc, key)
         atomic(path, key.encode())
-        return key, effective
+        return checked
     name = ask("First owner name for the personal dashboard", "personal")
     owner = uid("owner")
     with svc.db.tx():
         svc.db.sql("INSERT INTO owners VALUES(?,?)", owner, name)
         key = svc.auth.issue(owner, "local-terminal")
-        effective = check_key(svc, key)
+        checked = check_key(svc, key)
         atomic(path, key.encode())
     print(f"Saved the local device key privately in {path}. Issue separate keys for other applications.")
-    return key, effective
+    return checked

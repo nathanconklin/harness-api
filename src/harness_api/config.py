@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 from .common import unique
 
 CODEX = "harness-api-codex"
+CODEX_DEFAULT_MODEL = "gpt-6.3-astra"
+CODEX_DEFAULT_EFFORT = "xhigh"
+CODEX_DEFAULT_IMAGE = "gpt-image-2"
 CLAUDE = "harness-api-claude"
 AGY = "harness-api-antigravity"
 IMAGE = CODEX + "-image"
@@ -77,6 +80,21 @@ class Harness(Strict):
     models: dict[str, Model]
     image_orchestrator: str | None = None
     image_generator: str | None = None
+    disabled_managed_tools: list[str] = []
+    allow_client_tools: bool = Field(default=True, strict=True)
+
+    @model_validator(mode="after")
+    def validate_tool_policy(self):
+        if self.disabled_managed_tools:
+            from .adapters.tools import MANAGED_TOOLS
+
+            disabled = set(self.disabled_managed_tools)
+            if disabled - MANAGED_TOOLS.keys():
+                raise ValueError("Unknown managed tool in disabled_managed_tools")
+            if self.enabled and disabled & {"harness_exec", "harness_progress"}:
+                raise ValueError("Text qualification requires harness_progress and harness_exec")
+            self.disabled_managed_tools = sorted(disabled)
+        return self
 
 
 class Policy(Strict):

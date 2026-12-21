@@ -17,6 +17,8 @@ import httpx
 import uvicorn
 import yaml
 
+from . import application_key
+from .adapters.diagnostics import verification
 from .adapters.probe import startup_check
 from .app import create_app
 from .cli import server_options
@@ -24,7 +26,7 @@ from .common import Fault, require
 from .config import CODEX, load_config, profile
 from .platforms.relay import credential_profile, provider_relay
 from .services.local_dashboard import local_origin
-from .startup_setup import QUALIFY, configure, dashboard_key, notify, private_dir, saved_key
+from .startup_setup import QUALIFY, ask, configure, dashboard_key, notify, private_dir, saved_key
 from .storage import atomic
 from .terminal import Dashboard
 
@@ -123,28 +125,46 @@ async def until_exit(work, watch, failure=None):
 
 async def terminal(app, api, url):
     """Only the owner can open the startup gate. An attached terminal is a normal API client."""
-    await discover(api)
-    async with asyncio.timeout(15) as deadline:
+    try:
+        await discover(api)
+    except (TimeoutError, httpx.TimeoutException):
+        raise Fault(
+            504, "https_timeout", "Local HTTPS discovery timed out. Check the private listener."
+        ) from None
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            raise Fault(
+                403, "dashboard_access", "Check the local dashboard key and its permissions."
+            ) from None
+        raise Fault(
+            503, "https_status", f"Local HTTPS discovery returned HTTP {exc.response.status_code}."
+        ) from None
+    deadline = asyncio.timeout(15)
 
-        def ready():
-            deadline.reschedule(None)
-            if app is None:
-                notify("attached")
-            else:
-                del api.headers["X-Harness-Startup"]
-                app.state.startup_token = None
-                atomic(app.state.launcher_pid, str(os.getpid()).encode())
-                notify("ready")
+    def ready():
+        deadline.reschedule(None)
+        if app is None:
+            notify("attached")
+        else:
+            del api.headers["X-Harness-Startup"]
+            app.state.startup_token = None
+            atomic(app.state.launcher_pid, str(os.getpid()).encode())
+            notify("ready")
 
-        board = Dashboard(api, dashboard_url=url, ready=ready, attached=app is None)
-        await board.run_async()
-        require(
-            not deadline.expired(),
-            503,
-            "terminal_timeout",
-            "The terminal did not display live data in time.",
-        )
-        require(board.return_code in (None, 0), 503, "terminal_failed", "Dashboard exited unexpectedly.")
+    board = Dashboard(api, dashboard_url=url, ready=ready, attached=app is None)
+    try:
+        async with deadline:
+            await board.run_async()
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+    require(
+        not deadline.expired(),
+        503,
+        "terminal_timeout",
+        "The dashboard did not display live data within 15s.",
+    )
+    require(board.return_code in (None, 0), 503, "terminal_failed", "Dashboard exited unexpectedly.")
 
 
 async def attach(cfg, key_path):
@@ -166,12 +186,8 @@ async def attach(cfg, key_path):
 async def serve_session(app, server, listener, tls, key, effective, public=None):
     cfg = app.state.runs.cfg
     print("Testing live Codex with one short prompt (up to 60 seconds for the reply)…", flush=True)
-    try:
-        await startup_check(app.state.runs.router.registry, effective)
-    except TimeoutError:
-        raise Fault(
-            503, "codex_timeout", "Codex timed out. Check login, relay and quota before retrying."
-        ) from None
+    with verification(cfg, app.state.launcher_pid.parent, "startup") as trace:
+        await startup_check(app.state.runs.router.registry, effective, trace=trace)
     url = local_origin(cfg.server) + "/dashboard"
     print(f"Codex passed. Checking HTTPS and dashboard access at {url}…", flush=True)
     # The outer owner runs the FastAPI lifespan once and handles all signals.
@@ -208,6 +224,7 @@ async def lifetime(cfg, key_path):
     server = uvicorn.Server(config)
     tls = ssl.create_default_context(cafile=os.environ.get("HARNESS_CA") or cfg.server.dashboard_ca)
     verify_tls(config.ssl, tls)
+    print("Local TLS certificate and key check passed.", flush=True)
     with reserve(cfg.server) as listener:
         # Keep the relay alive through worker shutdown. Acquire the database lock
         # before touching any relay socket or spending provider capacity.
@@ -231,7 +248,17 @@ async def lifetime(cfg, key_path):
                 public = external, sock, gate
                 print(f"Public API enabled via TCP passthrough for {cfg.internet.hostname}.", flush=True)
             profile_dir = credential_profile(cfg)
-            key, effective = dashboard_key(svc, key_path)
+            key, kid, effective = dashboard_key(svc, key_path)
+            owner = svc.auth.current(kid).owner
+            try:
+                application_key.setup(svc.auth, owner, ask)
+            except (Fault, OSError) as exc:
+                if isinstance(exc, Fault) and (exc.code == "cancelled" or exc.status >= 500):
+                    raise
+                # A problem with the client file must not disable independent device keys.
+                detail = exc.message if isinstance(exc, Fault) else "Check project .env permissions."
+                print(f"Application key setup incomplete. {detail}", flush=True)
+            app.state.pairing.enable_launcher(kid)
             print("Checking the private provider relay and worker isolation…", flush=True)
             relay = await resources.enter_async_context(provider_relay(profile_dir))
             work = serve_session(app, server, listener, tls, key, effective, public)
@@ -274,7 +301,7 @@ def claim_installation(fd, marker):
         marker.unlink(missing_ok=True)
         return None
     require(
-        os.getenv("HARNESS_QUALIFY") != "1",
+        os.getenv("HARNESS_QUALIFY") not in ("1", "image"),
         409,
         "already_running",
         "Stop Harness API in the first terminal before requalifying.",
@@ -305,6 +332,12 @@ def launch(config_path):
     fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         owner = claim_installation(fd, private / "launcher.pid")
+        if os.getenv("HARNESS_QUALIFY") == "image":
+            from .qualification import qualify_image
+
+            qualify_image(path, ask)
+            notify("qualified")
+            return
         if owner is not None:
             print("Attaching to Harness API. Q closes only this dashboard.", flush=True)
             asyncio.run(supervise(load_config(path), private / "dashboard.key", owner_pid=owner))
@@ -333,9 +366,17 @@ def start(config_path):
         raise SystemExit(
             f"{exc.message} ({exc.code}) See docs/operations.md and retry ./start.sh or .\\start.ps1."
         ) from None
-    except (ssl.SSLError, httpx.HTTPError, TimeoutError):
+    except (ssl.SSLError, httpx.HTTPError):
         raise SystemExit(
             "Local HTTPS check failed. Verify localhost TLS, server.dashboard_ca and dashboard key permissions."
+        ) from None
+    except TimeoutError:
+        raise SystemExit(
+            "Startup operation timed out. Check the last reported step in this terminal."
+        ) from None
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(
+            f"Codex version check timed out after {exc.timeout}s. Check the native executable."
         ) from None
     except (
         ValueError,

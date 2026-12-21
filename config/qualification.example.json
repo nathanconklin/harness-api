@@ -22,12 +22,14 @@
         "provider_default",
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "<ALTERNATE_CODEX_MODEL>": [
         "provider_default",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ]
     }
   },
@@ -50,12 +52,14 @@
         "provider_default",
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "<ALTERNATE_CODEX_MODEL>": [
         "provider_default",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ]
     },
     "image_generator": "<VERIFIED_IMAGE_GENERATOR>"

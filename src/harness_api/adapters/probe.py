@@ -1,6 +1,6 @@
 """Opt-in, out-of-band CLI qualification. No listener or production database."""
 
-import asyncio
+import contextlib
 import secrets
 import tempfile
 from pathlib import Path
@@ -9,10 +9,20 @@ from ..common import require
 from ..config import CODEX, IMAGE
 from ..services.files import validate_image
 from . import Registry
-from .cli import CodexCLI
+from .cli import CodexCLI, codex_deadline
+from .diagnostics import TOOL_REJECTIONS, verification
+
+# A provider can report a blocker, but only actual correlated tool events
+# and the withheld marker can qualify a route. Never persist arbitrary output.
+PROBE_HINTS = {
+    "NO_TOOL_CATALOG": "catalog_unavailable",
+    "TOOL_NOT_FOUND": "tool_not_discovered",
+    "TOOL_DENIED": "provider_tool_denied",
+    "TOOL_ERROR": "provider_tool_error",
+}
 
 
-async def startup_check(registry, effective):
+async def startup_check(registry, effective, *, trace=None):
     """One confirmed text turn. No qualification bypass, tools, retries or saved conversation."""
     require(
         not registry.simulation and registry.available(CODEX),
@@ -32,11 +42,13 @@ async def startup_check(registry, effective):
         workspace = Path(folder) / "workspace"
         workspace.mkdir(mode=0o700)
         driver = registry.driver(CODEX, workspace)
+        driver.progress = True
+        driver.trace = trace
         try:
-            async with asyncio.timeout(registry.cfg.limits.startup):
+            async with codex_deadline(driver, registry.cfg.limits.startup):
                 await driver.start(conversation, run)
             answer = []
-            async with asyncio.timeout(60):
+            async with codex_deadline(driver, 60):
                 async for event in driver.turn(conversation, run):
                     if event["type"] == "text":
                         answer.append(event["text"])
@@ -97,9 +109,15 @@ async def probe(cfg, args):
     async def turn(driver, prompt):
         run["prompt"] = prompt
         answer = ""
-        async with asyncio.timeout(cfg.limits.image if args.image else cfg.limits.normal):
+        async with codex_deadline(driver, cfg.limits.image if args.image else cfg.limits.normal):
             async for event in driver.turn(conversation, run):
                 if event["type"] == "image":
+                    require(
+                        args.image and "image_bytes" not in evidence,
+                        502,
+                        "image_ambiguous",
+                        "Unexpected extra image.",
+                    )
                     raw, _ = validate_image(event["data"], "1024x1024", cfg.limits)
                     evidence["image_bytes"] = len(raw)
                 elif event["type"] == "text":
@@ -115,6 +133,17 @@ async def probe(cfg, args):
                         "unexpected_event",
                         "CLI requested interaction during probe.",
                     )
+        if not args.image and not evidence["turns"]:
+            hint = getattr(driver.trace, "hint", None)
+            if driver.trace and not hint and answer.strip() in PROBE_HINTS:
+                driver.trace.hint = PROBE_HINTS[answer.strip()]
+            require(
+                evidence["progress"]
+                and ("isolated_commands" not in features or evidence["isolated_command"]),
+                502,
+                hint if hint in TOOL_REJECTIONS else "missing_tools",
+                "Required Codex tools were not confirmed. Check the managed MCP policy and session.",
+            )
         require(
             evidence.get("image_bytes") if args.image else marker in answer,
             502,
@@ -123,45 +152,62 @@ async def probe(cfg, args):
         )
         evidence["turns"] += 1
 
-    with tempfile.TemporaryDirectory(dir=cfg.runtime_root) as root:
+    with tempfile.TemporaryDirectory(dir=cfg.runtime_root) as root, contextlib.ExitStack() as stack:
         workspace = Path(root) / "workspace"
         workspace.mkdir(mode=0o700)
         driver = CodexCLI(cfg, route, workspace, features)
+        driver.progress = getattr(args, "progress", False)
+        driver.trace = getattr(args, "trace", None)
+        if args.image and getattr(args, "private", None):
+            driver.trace = stack.enter_context(verification(cfg, args.private, "image"))
         try:
-            await asyncio.wait_for(driver.start(conversation, run), cfg.limits.startup)
+            async with codex_deadline(driver, cfg.limits.startup):
+                await driver.start(conversation, run)
             if args.image:
                 await turn(driver, "An opaque square watercolor of a tree on a hillside.")
                 return evidence
-            prompt = "Send probe-start using harness_progress. "
+            prompt = 'Invoke harness_progress with {"message":"probe-start"}. '
             if "isolated_commands" in features:
                 (workspace / "probe.txt").write_text(marker)
-                prompt += 'Use harness_exec with argv ["cat","probe.txt"]. Remember and return the exact marker from that file.'
+                prompt += (
+                    'Then invoke harness_exec with {"argv":["cat","probe.txt"]}. '
+                    "Remember and return only the exact marker from its output. "
+                )
             else:
-                prompt += "Remember and return this exact marker " + marker
-            await turn(driver, prompt)
-            require(
-                evidence["progress"]
-                and ("isolated_commands" not in features or evidence["isolated_command"]),
-                502,
-                "missing_tools",
-                "The expected CLI tools were not confirmed.",
+                prompt += "Remember and return this exact marker " + marker + ". "
+            prompt += (
+                "If blocked, return only NO_TOOL_CATALOG if the namespace is unavailable, "
+                "TOOL_NOT_FOUND if a tool is missing, TOOL_DENIED if refused, or TOOL_ERROR if the call failed."
             )
+            await turn(driver, prompt)
             recall = "Without using tools, return only the exact marker you just memorized."
             await turn(driver, recall)
             conversation["native"] = {"id": driver.native_id}
         finally:
             await driver.close()
+            if args.image and driver.trace:
+                driver.trace.observe_image_rollout(driver.home, driver.native_id, cfg.limits.max_image * 2)
+                evidence["collection"] = driver.trace.image
         if "resume" in features:
             driver = CodexCLI(cfg, route, workspace, features)
+            driver.progress = getattr(args, "progress", False)
+            driver.trace = getattr(args, "trace", None)
             try:
-                outcome = await asyncio.wait_for(driver.start(conversation, run), cfg.limits.restore)
+                async with codex_deadline(driver, cfg.limits.restore):
+                    outcome = await driver.start(conversation, run)
                 require(
-                    outcome == "native_resumed",
+                    outcome in ("native_resumed", "resume_pending"),
                     502,
                     "resume_failed",
                     "Native CLI resume was not confirmed.",
                 )
                 await turn(driver, recall)
+                require(
+                    driver.native_id == conversation["native"]["id"],
+                    502,
+                    "resume_failed",
+                    "Codex resumed a different session.",
+                )
                 evidence["native_resume"] = True
             finally:
                 await driver.close()

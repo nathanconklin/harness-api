@@ -10,7 +10,7 @@ import time
 import uuid
 
 from harness_api.client import client
-from harness_api.config import IMAGE, ROUTES
+from harness_api.config import CODEX_DEFAULT_IMAGE, IMAGE, ROUTES
 
 
 def require(value, message):
@@ -94,7 +94,7 @@ def workspace_test(api, reviewer, route):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model", required=True, choices=sorted(ROUTES))
+    p.add_argument("--model", required=True, choices=sorted([*ROUTES, CODEX_DEFAULT_IMAGE]))
     p.add_argument("--profile", required=True, choices=["linux", "wsl2", "windows", "macos"])
     p.add_argument(
         "--live",
@@ -112,7 +112,8 @@ def main():
         help="Named same-owner harness-client profile for independent approval and download",
     )
     args = p.parse_args()
-    require(not args.workspace or args.model != IMAGE, "Choose a text route for workspace checks.")
+    route = IMAGE if args.model == CODEX_DEFAULT_IMAGE else args.model
+    require(not args.workspace or route != IMAGE, "Choose a text route for workspace checks.")
     require(not args.second_profile or args.workspace, "Use --workspace for the second device.")
     with client() as api:
 
@@ -128,14 +129,17 @@ def main():
         require(capabilities.get("simulation") is False, "Refusing to count simulated results as live.")
         require(capabilities["execution_profile"] == args.profile, "Unexpected execution boundary.")
         require(
-            any(v["id"] == args.model for v in capabilities["models"]),
+            any(v["id"] == route for v in capabilities["models"]),
             "The chosen route has no qualification.",
         )
         key = {"Idempotency-Key": str(uuid.uuid4())}
-        if args.model == IMAGE:
+        if route == IMAGE:
+            require(
+                request("GET", "models/" + args.model).json()["id"] == IMAGE, "Image model unavailable."
+            )
             path = "images/generations"
             body = dict(
-                model=IMAGE,
+                model=args.model,
                 prompt="An autumn view of a university campus in watercolor",
                 n=1,
                 size="1024x1024",
@@ -158,10 +162,10 @@ def main():
         )
         session = "harness/sessions/" + cid
         status = request("GET", session).json()
-        require(status["model"] == args.model and status["session_id"], "No matching session.")
+        require(status["model"] == route and status["session_id"], "No matching session.")
         stopped = request("POST", session + "/stop").json()
         require(stopped["session_id"] is None, "Worker not stopped.")
-        if args.model == IMAGE:
+        if route == IMAGE:
             data = result.json()["data"]
             require(len(data) == 1, "Expected one image.")
             img = base64.b64decode(data[0]["b64_json"], validate=True)

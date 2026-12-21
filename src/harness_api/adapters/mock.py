@@ -4,7 +4,7 @@ import asyncio
 import base64
 
 from ..common import Fault, uid
-from ..config import ROUTES, Harness, Model
+from ..config import CODEX_DEFAULT_EFFORT, ROUTES, Harness, Model
 from ..services.files import fixture_png
 
 
@@ -12,12 +12,15 @@ def configure(cfg):
     cfg = cfg.model_copy(deep=True)
     for provider in set(ROUTES.values()):
         default = f"mock-{provider}"
+        efforts = ["provider_default", "low", "medium", "high"]
+        if provider == "codex":
+            efforts.append(CODEX_DEFAULT_EFFORT)
         cfg.harnesses[provider] = Harness(
             enabled=True,
             default_model=default,
-            default_reasoning_effort="medium" if provider == "codex" else "provider_default",
+            default_reasoning_effort=CODEX_DEFAULT_EFFORT if provider == "codex" else "provider_default",
             models={
-                default: Model(efforts=["provider_default", "low", "medium", "high"]),
+                default: Model(efforts=efforts),
                 default + "-alt": Model(efforts=["provider_default", "high"], default_effort="high"),
             },
             image_orchestrator=default,

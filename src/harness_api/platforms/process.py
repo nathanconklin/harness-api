@@ -12,7 +12,7 @@ class Process:
     process = None
     job = None
 
-    async def launch(self, cfg, workspace, provider, mode, argv):
+    async def launch(self, cfg, workspace, provider, mode, argv, *, mcp_tools=None):
         profile = cfg.execution_profile
         isolation = cfg.isolation
         policy = dict(
@@ -32,6 +32,8 @@ class Process:
             host_mounts=[],
             max_workspace=cfg.limits.max_workspace,
         )
+        if mcp_tools is not None:
+            policy["mcp_tools"] = mcp_tools
         env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
         if os.name == "posix":
             env.update(PATH="/usr/bin:/bin", LANG="C.UTF-8")

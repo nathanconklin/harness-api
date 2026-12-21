@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Protocol
 
 from ..common import digest, require
-from ..config import IMAGE, ROUTES
+from ..config import CODEX, IMAGE, ROUTES
 from .cli import CodexCLI
 from .mock import Mock
+from .tools import MANAGED_TOOLS, effective_features
 
 
 class Driver(Protocol):
@@ -41,6 +42,7 @@ def qualification_identity(cfg):
             platform.release(),
             os.getenv("WSL_DISTRO_NAME"),
             cfg.harnesses["codex"].model_dump(mode="json"),
+            sorted(MANAGED_TOOLS),
             cfg.isolation.model_dump(mode="json", exclude={"qualification", "development_sources"}),
             sorted(cfg.isolation.development_sources),
         ]
@@ -178,7 +180,10 @@ class Registry:
         return route in self.reports
 
     def features(self, route):
-        return self.reports[route]["features"]
+        features = self.reports[route]["features"]
+        if route == CODEX:
+            return effective_features(self.cfg.harnesses["codex"], features)
+        return features
 
     def driver(self, route, workspace) -> Driver:
         require(self.available(route), 503, "adapter_unavailable", "Check adapter qualification.")

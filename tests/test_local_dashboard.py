@@ -22,6 +22,7 @@ ORIGIN = "https://localhost:9443"
 ROOT = "/v1/harness/dashboard"
 PROOF = "X-Harness-Local-Proof"
 LOCAL = "/dashboard/local/"
+LAUNCHER = {"X-Harness-Local-Dashboard": "1", "Sec-Fetch-Site": "same-origin"}
 
 
 def encode(data):
@@ -90,6 +91,117 @@ def status(api):
         .raise_for_status()
         .json()["enrollment"]
     )
+
+
+@pytest.mark.parametrize("access,peer", [("loopback", "127.0.0.1"), ("personal_vpn", "::1")])
+def test_launcher_dashboard_controls_without_credentials(deployment, access, peer):
+    deployment[0].server.access = access
+    with service(deployment, None) as (api, svc, h, t):
+        api.client._transport.client = (peer, 4500)
+        assert api.get("/dashboard/session", headers=LAUNCHER).status_code == 403
+        for auth in (h[0], h[2]):
+            assert api.post("/v1/responses", json={"input": "private prompt"}, headers=auth).is_success
+        api.client._transport.app.state.pairing.enable_launcher(key_id(deployment))
+        session = api.get("/dashboard/session", headers=LAUNCHER).raise_for_status().json()
+        assert session["mode"] == "launcher" and session["csrf"] and not api.client.cookies
+        assert api.get(ROOT).status_code == 401
+        result = api.get(ROOT, headers=LAUNCHER)
+        assert result.json()["total"] == 1 and "private prompt" not in result.text
+        row = result.json()["data"][0]
+        assert "stop" in row["actions"]
+        history = api.get(ROOT + "/history", headers=LAUNCHER).json()
+        assert {item["id"] for item in history["data"]} == {row["id"]}
+        path = "/v1/harness/sessions/" + row["id"]
+        write = {**LAUNCHER, "Origin": ORIGIN, "X-CSRF-Token": session["csrf"]}
+        for invalid in [
+            {**LAUNCHER, "Origin": ORIGIN},
+            {**LAUNCHER, "X-CSRF-Token": session["csrf"]},
+            {**write, "X-CSRF-Token": "invalid"},
+            {**write, "Origin": "https://other.example"},
+        ]:
+            assert api.post(path + "/stop", headers=invalid, json={}).status_code == 403
+        for action in ("stop", "start", "restart"):
+            assert api.post(path + "/" + action, headers=write, json={}).is_success
+        for method, target in [
+            ("GET", "/v1/models"),
+            ("GET", "/v1/files"),
+            ("GET", "/v1/conversations/" + row["id"]),
+            ("POST", "/v1/responses"),
+            ("POST", ROOT + "/pair"),
+            ("POST", ROOT + "/pair/current"),
+            ("POST", "/dashboard/logout"),
+            ("POST", "/dashboard/login"),
+        ]:
+            assert api.request(method, target, headers=write).status_code == 403
+        policy = svc.cfg.key_policies["personal"]
+        policy.scopes.remove("sessions:control")
+        assert api.post(path + "/stop", headers=write, json={}).status_code == 403
+        assert not api.get(ROOT, headers=LAUNCHER).json()["data"][0]["actions"]
+        policy.scopes.remove("dashboard:read")
+        assert api.get(ROOT, headers=LAUNCHER).status_code == 403
+        policy.scopes.add("dashboard:read")
+        svc.db.sql("UPDATE keys SET revoked=? WHERE id=?", t.now(), key_id(deployment))
+        assert api.get(ROOT, headers=LAUNCHER).status_code == 401
+        assert api.get("/dashboard/session", headers=LAUNCHER).status_code == 401
+
+
+def test_launcher_checks_socket_origin_and_credentials_on_each_request(deployment):
+    with service(deployment, None) as (api, svc, h, t):
+        api.client._transport.app.state.pairing.enable_launcher(key_id(deployment))
+        session = api.get("/dashboard/session", headers=LAUNCHER).raise_for_status().json()
+        for bad in [
+            {"Host": "vpn.example:9443"},
+            {"Host": "127.0.0.1:9443"},
+            {"Host": "localhost:9444"},
+            {"Origin": "https://outside.example"},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Via": "gateway"},
+            {"Forwarded": "for=127.0.0.1"},
+            {"X-Forwarded-For": "127.0.0.1"},
+            {"X-Real-IP": "::1"},
+            {"Cookie": "__Host-harness=invalid"},
+            {"X-Harness-Local-Dashboard": "0"},
+            {PROOF: "invalid"},
+            h[0],
+        ]:
+            assert api.get(ROOT, headers={**LAUNCHER, **bad}).status_code == 403
+        marker = ("X-Harness-Local-Dashboard", "1")
+        assert api.get(ROOT, headers=[marker]).status_code == 403
+        assert api.get(ROOT, headers=[*LAUNCHER.items(), marker]).status_code == 403
+        api.client.base_url = "http://localhost:9443"
+        assert api.get(ROOT, headers=LAUNCHER).status_code == 403
+        api.client.base_url = ORIGIN
+        write = {**LAUNCHER, "Origin": ORIGIN, "X-CSRF-Token": session["csrf"]}
+        for peer in ["192.168.0.5", "172.29.12.1", "2001:db8::1", "not-an-ip"]:
+            api.client._transport.client = (peer, 1234)
+            assert api.get("/dashboard/session", headers=LAUNCHER).status_code == 403
+            assert api.get(ROOT, headers=LAUNCHER).status_code == 403
+            target = "/v1/harness/sessions/conv_" + "0" * 32 + "/start"
+            assert api.post(target, headers=write, json={}).status_code == 403
+    with service(deployment, None) as (api, svc, h, t):
+        assert api.get(ROOT, headers=LAUNCHER).status_code == 403
+        api.client._transport.app.state.pairing.enable_launcher(key_id(deployment))
+        assert api.get("/dashboard/session", headers=LAUNCHER).json()["csrf"] != session["csrf"]
+
+
+def test_launcher_run_controls_return_only_browser_summary(deployment):
+    with service(deployment, None) as (api, svc, h, t):
+        api.client._transport.app.state.pairing.enable_launcher(key_id(deployment))
+        session = api.get("/dashboard/session", headers=LAUNCHER).json()
+        write = {**LAUNCHER, "Origin": ORIGIN, "X-CSRF-Token": session["csrf"]}
+        cid = api.post("/v1/conversations", headers=h[0], json={}).json()["id"]
+        run = api.post("/v1/harness/conversations/" + cid + "/runs", headers=h[0], json={"input": "[hold]"})
+        path = "/v1/harness/runs/" + run.json()["id"]
+        api.runner.run(asyncio.sleep(0.05))
+        for action in ("pause", "resume", "cancel"):
+            payload = {}
+            if action == "resume":
+                check = api.get(path + "/recovery", headers=LAUNCHER).raise_for_status().json()
+                assert check["uncertain"]
+                assert api.post(path + "/resume", headers=write, json={}).status_code == 409
+                payload = dict(side_effects_reconciled=True, workspace_digest=check["workspace_digest"])
+            result = api.post(path + "/" + action, headers=write, json=payload)
+            assert set(result.raise_for_status().json()) == {"id", "status"}
 
 
 def test_enrollment_confirmation_restart_owner_and_remote_pairing(deployment):

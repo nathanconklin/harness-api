@@ -9,6 +9,7 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 
+from ..adapters.tools import managed_tools
 from ..common import Fault, digest, require, uid, utc
 
 
@@ -112,6 +113,14 @@ class Sessions:
         adapter = r["adapter"]
         harness = self.cfg.harnesses[adapter]
         effective = r["effective"]
+        tool_policy = None
+        if adapter == "codex":
+            features = self.router.registry.features(r["model"])
+            tool_policy = [
+                harness.allow_client_tools,
+                harness.disabled_managed_tools,
+                sorted(managed_tools(self.cfg, r, features)),
+            ]
         if (
             adapter == "codex"
             and "turn_settings" in self.router.registry.features(r["model"])
@@ -124,6 +133,7 @@ class Sessions:
                 r["model"],
                 effective,
                 r["mode"],
+                tool_policy,
                 r.get("tools", []),
                 r.get("instructions", ""),
                 r.get("response_schema"),
@@ -159,8 +169,9 @@ class Sessions:
             c["recovery"] != "blocked", 409, "recovery_blocked", "Check durable state before continuing."
         )
         if current:
-            c["recovery"] = "reused"
-            self.db.save(c, False)
+            if current.driver.native_id:
+                c["recovery"] = "reused"
+                self.db.save(c, False)
             self.db.event(cid, r.get("id"), "session.reused")
             return current
         require(
@@ -188,7 +199,10 @@ class Sessions:
             timeout = self.cfg.limits.restore if lease.state == "restoring" else self.cfg.limits.startup
             outcome = await asyncio.wait_for(driver.start(c, r), timeout)
             c = self.db.conv(cid)
-            c["native"] = {"id": driver.native_id, "signature": signature}
+            if driver.native_id:
+                c["native"] = {"id": driver.native_id, "signature": signature}
+            elif outcome != "resume_pending":
+                c.pop("native", None)
             c["recovery"] = outcome
             self.db.save(c, False)
             self.db.event(cid, r.get("id"), "session.ready", {"recovery": outcome})

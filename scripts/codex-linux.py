@@ -72,6 +72,7 @@ def main():
     cmd = [
         "/usr/bin/bwrap",
         "--unshare-all",
+        "--unshare-user",
         "--new-session",
         "--die-with-parent",
         "--disable-userns",

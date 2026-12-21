@@ -68,21 +68,67 @@ The launcher receives `--policy <json> -- <executable> <args...>` using an argum
 
 Only the interactive Codex CLI is registered for live use. The registry checks `transport: codex-cli` along with the approved WSL 2 binary, launcher, profile and feature report. Old App Server reports cannot activate this driver. Claude Code and Antigravity remain deferred. The common driver interface handles startup, a sequence of turn events, health and shutdown.
 
-A compatible conversation reuses one pseudo-terminal. Codex receives `--no-daemon --no-alt-screen --sandbox read-only --ask-for-approval never` and the selected model and effort at startup. Project tools are separate from this controller. Managed hooks identify startup and submission, correlate the session, prompt digest and turn, and deliver the final message. A terminal emulator processes redraws and answers cursor queries. Only explicit public activity and confirmed output enter the response. A missing or mismatched completion interrupts the run for review.
+A compatible conversation reuses one pseudo-terminal. Codex receives `--no-daemon --no-alt-screen --sandbox read-only --ask-for-approval never` and the selected model and effort at startup. Project tools are separate from this controller.
+
+Codex 0.179.0 can defer `SessionStart` until the first request. The launcher checks raw input mode, bracketed paste and the visible prompt editor before submitting that request once. Opening an idle terminal sends no warm-up prompt. The terminal display alone cannot confirm a session or provide an answer. Managed hooks must confirm the session UUID, the matching `UserPromptSubmit` digest and a new turn ID. Only the corresponding `Stop` can supply the final message. A missing or mismatched completion interrupts the run for review.
+
+While a confirmed turn is active, the controller blocks a second `SessionStart` with `source=startup`, a different valid UUID and no turn ID. It returns `continue: false` to that session and keeps waiting for the original answer under the same deadline. It never resubmits the prompt. A foreign submission, completion or interruption still fails the request.
+
+The controller checks each MCP tool call against the active session using [Codex 0.179.0 request metadata](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/mcp_tool_call.rs#L1632-L1664). Calls with a missing or mismatched `_meta.sessionId` cannot reach the tool broker. A queued call also expires when its turn ends.
+
+Codex can emit another [`SessionStart` after context compaction](https://developers.openai.com/codex/hooks/). The controller accepts `source=compact` only for the confirmed session. Compaction preserves the prepared prompt and current turn. An `Interrupt` ends the turn without an answer. See [private failure diagnostics](operations.md#private-codex-failure-summary) for startup errors.
 
 If qualified for resume, the driver tries `codex resume <uuid>` on a compatible restart. An exit or timeout before submission permits one reconstruction from bounded durable context. A mismatched session fails closed. An uncertain dispatch requires review before continuing. Changes to model, effort, instructions, tools or mode trigger a new worker. The separate image route accepts one new regular PNG under the active thread's private `generated_images` directory after the matching stop hook. Image tasks have no project tools. The service validates image dimensions and format, stores a normalized artifact and returns its bytes in base64.
 
+### Managed tool authorization
+
+Every eligible tool in the [server registry](../src/harness_api/adapters/tools.py) receives a named Codex approval automatically. This applies to future registrations too. Review the registry and release notes before upgrading. To opt out, set exclusions under the existing `harnesses.codex` entry in the private `harness.yaml`.
+
+```yaml
+harnesses:
+  codex:
+    disabled_managed_tools: [harness_fetch, harness_read_reference]
+    allow_client_tools: true
+```
+
+The defaults are an empty exclusion list and enabled client functions. An unknown exclusion or disabling `harness_exec` or `harness_progress` on an enabled installation fails validation. Both are mandatory for live text qualification. Stop the service and run `./start.sh --qualify` after a policy change. Review the executable hashes and the passing evidence. Earlier permissions and incompatible sessions cannot grant new access.
+
+| Tool | Conditions |
+| --- | --- |
+| `harness_progress` | Text work updates |
+| `harness_exec` | Qualified isolated commands. Planning and independent checks use read-only workspaces |
+| `harness_fetch` | Configured sources and a matching attached dependency lock entry. Unavailable during planning |
+| `harness_read_reference` | Qualified permission flow, configured public reference and exact approval before reading |
+| `harness_question`, `harness_questions` | Qualified questions. The user must supply the answer |
+| `harness_view_image` | Qualified image input and an image supplied for this turn |
+| `harness_propose_checks` | Planning with isolated commands. Recording commands does not authorize execution |
+| `harness_task` | Goal with approved tasks. Independent checks determine success |
+
+The controller limits `mcp_servers.harness.enabled_tools` to the resolved names and sets [per-tool approval](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-mcp/src/server.rs#L559-L583) to `approve` in a read-only, session-specific configuration. It checks the registration against that configuration before launching Codex. Tool-free startup and image generation omit the MCP server. Other Codex installations and global settings are unaffected.
+
+For sessions with managed project tools, the adapter selects only `mcp__harness` in [Codex's direct tool namespaces](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/config.schema.json#L677-L683). This makes the registered functions visible to code-mode-only models at turn start, including after resume. It leaves the controller's shell disabled and all broker checks in effect.
+
+Validated client functions use reserved-name checks and must be declared for the request. They require qualified client tools, are excluded during planning and return to the client for execution. Disable them with `allow_client_tools: false`. A client cannot register a managed handler or claim a reserved `harness_` name.
+
 ## WSL 2 and Linux
+
+Image workers instead expose the built-in `image_gen` namespace directly and run without project tools. After a matching stop hook the adapter waits up to ten seconds within the request deadline for one complete, stable PNG in the confirmed session directory. An image probe can use the temporary session's structured tool events for diagnostic categories. It never selects output from a transcript, terminal message or another session.
 
 ### Guided live checks
 
 Select `auto` on first setup. After changes, stop the app and use `.\start.ps1 -Qualify` or `./start.sh --qualify`. Install a native Linux Codex executable and use a separate WSL profile outside your project and data root. Keep the profile at 0700 and its file-backed `auth.json` at 0600. Check the displayed binary and launcher hashes and confirm the account permits this automation. If prompted, sign in through the official CLI using the dedicated `CODEX_HOME` shown by the wizard. Never copy credentials into the checkout.
 
-Choose each supported model and comma-separated effort list. The first effort is the default. Provide a verified `o200k_base` or `cl100k_base` encoding per model if clients supply token limits. Loading an encoding may require a first download. The launcher keeps its cache in the private installation. Leave the field blank to reject token-limited requests on that model. Enter an image generator identifier only when the account has the built-in image tool. The gateway can confirm a correlated output file but cannot independently confirm an undisclosed upstream generator ID.
+Guided setup suggests `gpt-6.3-astra` and `xhigh`. Press Enter to accept each suggestion or enter the exact CLI model ID and a supported effort. For multiple efforts enter a comma-separated list such as `xhigh,medium`. The first entry becomes the text default. Requalification offers your saved choices.
 
-Type `test` to spend capacity on disposable projects. The checks exercise case sensitivity, Bash, isolation between directories, write restrictions, missing host paths, network interfaces and document processing. They then check Codex progress, reading a withheld value, recall, native resume, a question, client tools, a registered read and image input. Optional capabilities are kept only if their checks pass for each selected pair. Image generation is a separate opt-in test. A failed required text test stops setup. A failed optional test leaves that capability disabled. Read the printed results and type `approve` to publish the reviewed evidence to the private installation. Declining preserves the previous configuration. These checks are separate from the one short prompt on every normal launch.
+Provide a verified `o200k_base` or `cl100k_base` encoding per model if clients supply token limits. Loading an encoding may require a first download. The launcher keeps its cache in the private installation. Leave a new field blank to reject token-limited requests on that model.
+
+At the image prompt, Enter accepts `gpt-image-2` on first setup. Type another verified ID to override it or `skip` to disable image generation. Selecting images adds `provider_default` to the tested efforts for the first model and uses additional capacity for an image request. Codex controls the built-in generator. The gateway can confirm a new image from the correct session but cannot independently verify the upstream generator ID.
+
+Type `test` once to authorize the selected checks on disposable projects. The checks exercise case sensitivity, Bash, isolation between directories, write restrictions, missing host paths, network interfaces and document processing. They then check Codex progress, reading a withheld value, recall, native resume, a question, client tools, a registered read, image input and any selected image generation. A failed required text test stops setup. A failed optional test leaves that capability disabled. Read the printed results and type `approve` to save the reviewed evidence to the private installation. Declining preserves the previous configuration. These checks are separate from the one short prompt on every normal launch.
 
 The generated report binds the executable, launcher, model settings, WSL kernel and distribution, profile and isolation settings. Repeat qualification after a change. Review host quotas, Windows forwarding, real billing, login renewal and provider-side settings independently. The manual process below remains available for separately reviewed installations.
+
+With a current guided text qualification and configured image model, use the [image-only check](operations.md#qualify-image-generation) to retest generation independently. Its report preserves the text entry and grants no new public access.
 
 ### Prepare a disposable qualification installation
 
@@ -107,7 +153,7 @@ python scripts/check-isolation.py
 ```bash
 harness-admin validate
 harness-admin probe-cli --live
-harness-admin probe-cli --live --model '<qualified-model>' --effort medium
+harness-admin probe-cli --live --model '<qualified-model>' --effort xhigh
 harness-admin probe-cli --live --image
 ```
 

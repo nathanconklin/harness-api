@@ -14,7 +14,51 @@ const date = ts => ts ? new Date(ts).toLocaleString() : "—";
 const duration = n => n == null ? "—" : [Math.floor(n/3600), Math.floor(n/60)%60, n%60].map(x=>String(x).padStart(2,"0")).join(":");
 const short = id => id.slice(-8);
 const nameOf = r => r.external ? "Standalone" : r.model.replace("harness-api-","").split("-").map(title).join(" ");
+let keyTimer, keyRequest=0;
+function hideKey(){
+  ++keyRequest;
+  clearTimeout(keyTimer);
+  el("key-value").textContent="";
+  el("key-status").textContent="";
+  el("copy-key").disabled=true;
+  if(el("key-dialog").open) el("key-dialog").close();
+}
+el("hide-key").onclick=hideKey;
+el("key-dialog").oncancel=hideKey;
+document.addEventListener("visibilitychange",()=>{if(document.hidden)hideKey();});
+window.addEventListener("pagehide",hideKey);
+el("show-key").onclick=async()=>{
+  if(connection?.mode!=="launcher" || document.hidden) return;
+  const request=++keyRequest;
+  el("key-status").textContent="Loading…";
+  el("key-dialog").showModal();
+  try{
+    const result=await api(base+"dashboard/client-key/reveal",{});
+    if(request!==keyRequest || document.hidden) return;
+    el("key-value").textContent=result.api_key;
+    el("copy-key").disabled=false;
+    el("key-status").textContent="Hides after 30 seconds";
+    keyTimer=setTimeout(hideKey,30000);
+  }catch{
+    if(request===keyRequest) el("key-status").textContent="Key unavailable. Check .env and key setup.";
+  }
+};
+el("copy-key").onclick=async()=>{
+  const request=keyRequest;
+  if(!el("key-value").textContent || document.hidden) return;
+  try{
+    await navigator.clipboard.writeText(el("key-value").textContent);
+    if(request===keyRequest) el("key-status").textContent="Copied to clipboard";
+  }catch{
+    if(request===keyRequest) el("key-status").textContent="Select the key to copy it manually.";
+  }
+};
 function connected(text, ok) {
+  const launcher=connection?.mode==="launcher";
+  el("show-key").hidden=!launcher || !ok;
+  if(!ok) hideKey();
+  if(launcher) el("access").textContent=ok?"Local · Connected":"Local";
+  el("link").hidden=launcher && ok;
   el("link").textContent=text;
   el("link").className=ok?"":"stale";
 }
@@ -54,30 +98,33 @@ function browserKey(value) {
 
 const binary64=buffer=>btoa(String.fromCharCode(...new Uint8Array(buffer)));
 async function signedProof(identity,target) {
-  const packet=await api("/dashboard/local/challenge",{target,public_key:identity.publicKey});
+  const packet=await api("/dashboard/local/challenge",{target,public_key:identity.publicKey},null);
   const message=["Harness API local dashboard v1",location.origin,target,packet.challenge].join("\n");
   const signature=await crypto.subtle.sign({name:"ECDSA",hash:"SHA-256"},
     identity.privateKey,new TextEncoder().encode(message));
   return {proof:packet.challenge+"."+binary64(signature),phrase:packet.phrase};
 }
 
-async function api(path, body, identity=null) {
+async function api(path, body, access=connection) {
   const headers = {};
   if(body) {
     headers["Content-Type"]="application/json";
-    if(connection?.csrf) headers["X-CSRF-Token"]=connection.csrf;
+    if(access?.csrf) headers["X-CSRF-Token"]=access.csrf;
     headers["Idempotency-Key"]=crypto.randomUUID();
   }
-  if(identity){
-    const signed=await signedProof(identity,path.split("?")[0]);
+  if(access?.mode==="launcher") headers["X-Harness-Local-Dashboard"]="1";
+  if(access?.identity){
+    const signed=await signedProof(access.identity,path.split("?")[0]);
     headers["X-Harness-Local-Proof"]=signed.proof;
   }
-  const local=identity || path.startsWith("/dashboard/local/");
+  const setup=path.startsWith("/dashboard/local/");
+  const local=setup || access?.mode==="launcher" || access?.mode==="local";
   const response=await fetch(path,{method:body?"POST":"GET",headers,body:JSON.stringify(body),
     mode:"same-origin",referrerPolicy:"same-origin",redirect:"error",
     credentials:local?"omit":"same-origin",cache:"no-store",
-    signal:AbortSignal.timeout(body && (!local || path.endsWith("/enroll"))?145000:6500)});
-  if(connection && (response.status===401 || (local && response.status===403))) signOut();
+    signal:AbortSignal.timeout(body && (!setup || path.endsWith("/enroll"))?145000:6500)});
+  if(connection && (access===connection || setup) &&
+      (response.status===401 || (local && response.status===403))) signOut();
   const result=await response.json();
   if(!response.ok) throw new Error(result.error?.message||"Request failed");
   return result;
@@ -167,7 +214,7 @@ async function refresh() {
   fetching=true;
   try {
     const size=Math.max(2,Math.min(8,Math.floor((innerHeight-355)/Math.max(41,innerHeight*.062))));
-    const result=await api(base+"dashboard?page="+page+"&limit="+size,undefined,current.identity);
+    const result=await api(base+"dashboard?page="+page+"&limit="+size);
     if(connection!==current||busy||result.page!==page)return;
     data=result;
     if(page>1 && !result.data.length){page=1;return;}
@@ -223,20 +270,22 @@ el("prev").onclick=()=>{if(!fetching){page--;refresh();}};
 el("next").onclick=()=>{if(!fetching){page++;refresh();}};
 el("logout").onclick=async()=>{
   try{
-    if(connection?.csrf) await api("/dashboard/logout",{});
+    if(connection?.mode==="paired") await api("/dashboard/logout",{});
     signOut();
     await offerEnrollment();
   }catch{connected("Sign out failed",false);}
 };
-async function connect(identity=null){
-  const session=await api("/dashboard/session",undefined,identity);
-  connection={identity,csrf:session.csrf};
+async function connect(mode="paired",identity=null){
+  const session=await api("/dashboard/session",undefined,{mode,identity});
+  if(session.mode!==mode) throw new Error("Unexpected dashboard access mode.");
+  connection={mode,identity,csrf:session.csrf};
+  const local=mode!=="paired";
   el("signin").hidden=true;
   el("logout").hidden=el("board").hidden=el("access").hidden=false;
-  el("access").textContent=identity?"Local · Read-only":"Remote · Paired";
-  el("access").className=identity?"local":"";
-  el("logout").textContent=identity?"Disconnect":"Sign out";
-  el("logout").title=identity?"Disconnect this tab. Reopen the bookmark to reconnect.":"End the paired session";
+  el("access").textContent=mode==="launcher"?"Local":identity?"Local · Read-only":"Remote · Paired";
+  el("access").className=local?"local":"";
+  el("logout").textContent=local?"Disconnect":"Sign out";
+  el("logout").title=local?"Disconnect this tab. Reload to reconnect.":"End the paired session";
   await refresh();
 }
 el("login").onsubmit=async e=>{
@@ -274,7 +323,7 @@ el("trust").onclick=async()=>{
     el("trust").hidden=true;
     el("verification").hidden=false;
     await api("/dashboard/local/enroll",{proof});
-    await connect(identity);
+    await connect("local",identity);
   }catch(error){
     signOut();
     el("login-error").textContent=error.message || "Could not enroll this browser. Check browser storage and try again.";
@@ -286,11 +335,17 @@ el("trust").onclick=async()=>{
   }
 };
 async function start(){
+  if(location.hostname==="localhost" && location.protocol==="https:"){
+    try{
+      await connect("launcher");
+      return;
+    }catch{ /* Standalone servers and ineligible connections use the existing sign-in flow. */ }
+  }
   if(localCapable()){
     try{
       const identity=await browserKey();
       if(identity){
-        await connect(identity);
+        await connect("local",identity);
         return;
       }
     }catch{ /* A cleared key or revoked enrollment falls back to pairing. */ }

@@ -13,11 +13,17 @@ From the project folder, run the command for your terminal.
 
 **You can use both terminals at once.** Run the other command with the same WSL distribution, Linux user and installation. It opens another dashboard on the running API without sending another Codex prompt. Press **Q** in a dashboard marked **Attached** to close just that view. PowerShell defaults to Ubuntu. WSL uses the current distribution and needs no Windows interop.
 
-- Applications can use [https://localhost:9443/v1](https://localhost:9443/v1) with a device API key. [Connect an application](docs/api.md).
-- Open [https://localhost:9443/dashboard](https://localhost:9443/dashboard) in a browser when you want it. [Local read-only enrollment and remote pairing](docs/dashboard.md) are available. The launcher leaves your browser closed.
+- Applications must send an API key to [https://localhost:9443/v1](https://localhost:9443/v1), even on this computer. Press **K** in the launcher terminal or choose **API key → Reveal** in the local web dashboard to see the application key for 30 seconds. [Connect an application](docs/api.md#application-api-key).
+- Open [https://localhost:9443/dashboard](https://localhost:9443/dashboard) on this computer for immediate access to the launcher's dashboard controls. On another device, use your private VPN address and the **12-character pairing code** shown in the terminal. [Dashboard access and security](docs/dashboard.md).
 - In Codex in this folder, say **“Please start my app”** or **“Can you start my app?”**. [Project instructions](AGENTS.md) select the command for the current shell.
 
-**First run** uses a private installation inside WSL 2. Choose `auto` for guided qualification. Review the native Codex CLI, dedicated login, model, reasoning effort and optional tokenizer. The checks use real provider capacity after you type `test`. Review the evidence and type `approve` to save passing capabilities privately. See [first launch](docs/operations.md#first-launch) for prerequisites, certificate trust and other distributions. Stop the session and use `.\start.ps1 -Qualify` or `./start.sh --qualify` to repeat the checks after a change.
+**First run** uses a private installation inside WSL 2. Choose `auto` for guided qualification. Review the native Codex CLI, launcher and dedicated login. Press Enter to accept `gpt-6.3-astra`, `xhigh` and `gpt-image-2`, or enter your own values. Type `skip` at the image prompt for text only.
+
+Typing `test` starts real requests, including an extra image test if selected. Review the evidence and type `approve` to save passing capabilities privately. See [first launch](docs/operations.md#first-launch) for prerequisites, certificate trust and troubleshooting. To repeat qualification, stop the session and run `.\start.ps1 -Qualify` or `./start.sh --qualify`.
+
+**To retest image generation alone**, stop the app and run `.\start.ps1 -QualifyImage` or `./start.sh --qualify-image`. This reuses valid text and isolation evidence. Type `test` for one live image request and `approve` to save a successful result. Start the app normally afterward. [Image qualification and troubleshooting](docs/operations.md#qualify-image-generation).
+
+**The application key** lives in `.env` at the configured project root. The launcher generates it on first setup or asks you to type `yes` once to register an existing key. Confirm only if you trust the file. Keep it private and preserve it through rebuilds. [Registration, deployment and rotation](docs/operations.md#application-key).
 
 **Each new API session** sends one small real prompt to Codex. This uses provider capacity. The app waits up to 60 seconds for the exact reply, checks authenticated HTTPS access, and opens for requests when the terminal displays live data. Failure stops the launch. The test leaves no saved conversation.
 
@@ -71,13 +77,9 @@ harness-client create
 
 ### Monitor harnesses
 
-On a configured Windows and WSL installation, the dashboard runs inside the same HTTPS service. Stop the live session before one-time enrollment. From the project root, run `bash scripts/dev.sh --enroll-local-browser` in WSL or use the following command in PowerShell.
+With `.\start.ps1` or `./start.sh`, open [the local dashboard](https://localhost:9443/dashboard) after the terminal appears. The browser must trust the HTTPS certificate. **Local · Connected** gives you the launcher's dashboard permissions without entering a code. The launcher leaves your browser closed.
 
-```powershell
-.\scripts\dev.ps1 -EnrollLocalBrowser
-```
-
-Open [https://localhost:9443/dashboard](https://localhost:9443/dashboard) and select **Trust this browser**. Compare the phrase on the page with the one in the enrollment terminal and type `yes` there if they match. The dashboard opens in **Local · Read-only** mode. Bookmark that page. Stop the enrollment process with Ctrl+C. On subsequent live starts use `.\start.ps1` or `./start.sh`. See the [local setup guide](docs/dashboard.md#trust-a-local-browser) for installation, fixture settings, revocation and troubleshooting.
+Use this mode on a trusted computer. Other local users and processes can access the same controls and reveal the application key. A TCP tunnel can make a remote connection look local. For a separately managed `harness-admin serve` installation, use pairing or [read-only browser enrollment](docs/dashboard.md#trust-a-local-browser).
 
 For the terminal view or remote browser pairing, run one of these commands from an authorized client.
 
@@ -86,7 +88,7 @@ harness-client dashboard
 harness-client dashboard pair
 ```
 
-The first opens a separate client for an already running API. Quitting that client leaves the API running. The second prints the HTTPS dashboard URL and a single-use code valid for five minutes. On a remote device, use your trusted private VPN hostname and enter the code. Keep the API key in your client.
+The first opens a separate client for an already running API. Quitting that client leaves the API running. Every interactive terminal dashboard displays a single-use code that refreshes after use or five minutes. The second command replaces the current code immediately. Keep the terminal private and the API key in your client.
 
 Both views show running terminals, work in progress, idle time remaining, paused and waiting tasks, recent starts and stops, and a 30-minute activity band. A paused task can outlast its terminal. Select a row to inspect it and confirm permitted controls. The [dashboard guide](docs/dashboard.md) covers device access, keyboard shortcuts and read-only standalone sessions.
 

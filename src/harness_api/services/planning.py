@@ -98,6 +98,7 @@ def questions(items):
 
 
 def policy_digest(who, cfg):
+    codex = cfg.harnesses.get("codex")
     return digest(
         [
             who.policy.model_dump(mode="json", exclude={"scopes", "allowed_routes"}),
@@ -105,5 +106,6 @@ def policy_digest(who, cfg):
             sorted(who.policy.allowed_routes),
             cfg.isolation.model_dump(mode="json", exclude={"development_sources"}),
             sorted(cfg.isolation.development_sources),
+            [codex.disabled_managed_tools, codex.allow_client_tools] if codex else None,
         ]
     )

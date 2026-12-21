@@ -28,10 +28,12 @@ class Headers(dict):
 @pytest.fixture
 def deployment(tmp_path):
     cfg = Settings(
+        project_root=tmp_path / "project",
         data_root=tmp_path / "data",
         runtime_root=tmp_path / "runtime",
         verifier_secret=tmp_path / "verifier",
     )
+    cfg.project_root.mkdir()
     clock = FakeClock()
     init_secret(cfg.verifier_secret)
     db = Store(cfg, clock)

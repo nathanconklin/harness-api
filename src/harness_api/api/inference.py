@@ -166,16 +166,17 @@ async def submit(request, data, endpoint, path_id=None):
         and not (
             key(request)
             and svc.db.sql(
-                "SELECT 1 FROM ledger WHERE owner=? AND key=?", who.owner, digest(key(request))
+                "SELECT 1 FROM ledger WHERE owner=? AND key=?", who.ledger_owner, digest(key(request))
             ).fetchone()
         )
     ):
         request.state.prepared = await prepare(svc, who, ext["attachments"])
     with svc.db.tx():
         ticket, duplicate = svc.db.dedup(
-            who.owner, key(request), identity, lambda: dispatch(request, data, endpoint, path_id)
+            who.ledger_owner, key(request), identity, lambda: dispatch(request, data, endpoint, path_id)
         )
         if duplicate:
+            svc.db.conversation_for(who, ticket["cid"])
             run = svc.db.run(ticket["rid"], who.owner)
             svc.router.revalidate(who, run)
     return ticket
@@ -196,6 +197,7 @@ def dispatch(request, data, endpoint, path_id=None):
     if previous:
         require(isinstance(previous, str))
         parent, _ = svc.db.output(previous, who.owner)
+        svc.db.conversation_for(who, parent)
         latest = svc.db.sql(
             "SELECT id FROM outputs WHERE cid=? ORDER BY rowid DESC LIMIT 1", parent
         ).fetchone()
@@ -216,7 +218,7 @@ def dispatch(request, data, endpoint, path_id=None):
         "conversation",
     )
     if cid:
-        svc.db.conv(cid, who.owner)
+        svc.db.conversation_for(who, cid)
     require(type(data.get("stream", False)) is bool, param="stream")
     common = {"model", "stream", "harness"}
     history = []
@@ -293,6 +295,7 @@ def dispatch(request, data, endpoint, path_id=None):
             iid = last.get("tool_call_id", last.get("call_id"))
             require(isinstance(iid, str))
             i = svc.db.interaction(iid, who.owner)
+            svc.db.conversation_for(who, i["conversation_id"])
             require(
                 i["kind"] == "client_tool" and cid in (None, i["conversation_id"]),
                 409,
@@ -393,6 +396,13 @@ def dispatch(request, data, endpoint, path_id=None):
         c = svc.db.conv(cid, who.owner) if cid else {}
         setting = svc.router.settings(
             who, data, endpoint, c.get("model"), headers.get("x-harness-underlying-model")
+        )
+        require(
+            svc.cfg.harnesses[setting["adapter"]].allow_client_tools,
+            403,
+            "tool_not_authorized",
+            "Client functions are disabled by policy.",
+            "tools",
         )
         require(
             "client_tools" in svc.router.registry.features(setting["model"]),
@@ -692,7 +702,10 @@ async def response(oid: str, request: Request):
     who = request.state.who
     who.need("conversations:read")
     require(oid.startswith("resp_"), 404, "not_found", "Response not found.")
-    return request.app.state.runs.db.output(oid, who.owner)[1]
+    db = request.app.state.runs.db
+    cid, result = db.output(oid, who.owner)
+    db.conversation_for(who, cid)
+    return result
 
 
 @router.post("/harness/conversations/{cid}/runs", status_code=202)

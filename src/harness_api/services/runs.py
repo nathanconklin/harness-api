@@ -173,7 +173,7 @@ class Runs:
 
     def admit(self, who, body, endpoint, cid, key, header, history, prompt, refs, version, prepared=None):
         who.need("runs:execute", "conversations:write")
-        bound = self.db.conv(cid, who.owner) if cid else None
+        bound = self.db.conversation_for(who, cid) if cid else None
         settings = self.router.settings(who, body, endpoint, bound and bound["model"], header)
         ext = body.get("harness", {})
         check_content(body)
@@ -335,7 +335,7 @@ class Runs:
                 else:
                     staged[name] = png
             if not c:
-                c = self.db.new(who.owner, settings["model"])
+                c = self.db.new(who.owner, settings["model"], application=who.application)
                 for msg in history:
                     append(c, msg["role"], msg["content"])
             c["model"] = settings["model"]
@@ -384,9 +384,9 @@ class Runs:
 
         with self.db.tx():
             ticket, duplicate = self.db.dedup(
-                who.owner, key, [endpoint, cid, body, header, version], create
+                who.ledger_owner, key, [endpoint, cid, body, header, version], create
             )
-        self.db.conv(ticket["cid"], who.owner)
+        self.db.conversation_for(who, ticket["cid"])
         if not duplicate:
             self.kick(ticket["cid"])
         return ticket
@@ -472,7 +472,7 @@ class Runs:
                         lock = parse(self.files.read(row))
                         require(isinstance(lock, dict), param="harness-dependencies.json")
                         r["dependency_lock"] = lock
-                if lease.driver.native_id and c.get("recovery") == "reconstructed":
+                if c.get("recovery") == "reconstructed":
                     r["context_files"] = [
                         dict(row)
                         for row in self.db.sql(
@@ -581,7 +581,8 @@ class Runs:
                 )
                 publish(event["text"])
             elif kind == "image":
-                require(image is None and r["mode"] == "image", 502, "image_count", "Unexpected image.")
+                require(r["mode"] == "image", 502, "unexpected_image", "Unexpected image in a text run.")
+                require(image is None, 502, "image_ambiguous", "More than one image returned for this run.")
                 image = validate_image(
                     event["data"], r["size"], self.cfg.limits, self.router.registry.simulation
                 )
@@ -640,8 +641,10 @@ class Runs:
         if not self.router.registry.simulation:
             reconcile(self.db, cid, rid if r["mode"] in ("normal", "goal") else None)
         c = self.db.conv(cid)
-        if c.get("native") and lease.driver.native_id:
-            c["native"]["id"] = lease.driver.native_id
+        if lease.driver.native_id:
+            c["native"] = {"id": lease.driver.native_id, "signature": lease.signature}
+            if c.get("recovery") == "resume_pending":
+                c["recovery"] = "native_resumed"
         with self.db.tx():
             if r["mode"] == "image":
                 require(image, 502, "missing_image", "No completed image result.")
@@ -796,6 +799,7 @@ class Runs:
     def reply(self, who, iid, data, version, key):
         who.need("runs:execute")
         i = self.db.interaction(iid, who.owner)
+        self.db.conversation_for(who, i["conversation_id"])
         kind = i["kind"]
         who.need(
             "permissions:decide"
@@ -902,7 +906,7 @@ class Runs:
             return self.enqueue(c, r)
 
         with self.db.tx():
-            ticket, duplicate = self.db.dedup(who.owner, key, ["answer", iid, data, version], submit)
+            ticket, duplicate = self.db.dedup(who.ledger_owner, key, ["answer", iid, data, version], submit)
         if not duplicate:
             self.kick(ticket["cid"])
         return ticket

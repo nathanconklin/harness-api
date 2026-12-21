@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,42 @@ def test_pairing_expiry_rate_limit_and_revocation(env):
     kid = auth[0]["Authorization"].split("_")[1].split(".")[0]
     svc.db.sql("UPDATE keys SET revoked=? WHERE id=?", t.now(), kid)
     assert api.get(BASE).status_code == 401
+
+
+def test_terminals_share_one_active_code_per_key(env):
+    api, svc, auth, t = env
+    current = BASE + "/pair/current"
+    api.client.headers.pop("authorization")
+    assert api.post(current).status_code == 401
+
+    def read(key=0):
+        return api.post(current, headers=auth[key]).raise_for_status().json()
+
+    def login(code):
+        return api.post("/dashboard/login", headers=ORIGIN, json={"code": code})
+
+    first = read()
+    assert re.fullmatch("[0-9A-F]{12}", first["code"]) and first["expires_in"] == 300
+    t.value += 61
+    assert read() == dict(code=first["code"], expires_in=239)
+    assert svc.db.sql("SELECT COUNT(*) FROM audit WHERE action='dashboard.pair'").fetchone()[0] == 1
+    second = read(1)
+    assert second["code"] != first["code"]
+    assert first["code"] not in api.get(BASE, headers=auth[0]).text
+    assert login(first["code"]).is_success
+    assert login(first["code"]).status_code == 401
+    csrf = api.get("/dashboard/session").json()["csrf"]
+    assert api.post(current, headers={**ORIGIN, "X-CSRF-Token": csrf}).status_code == 403
+    fresh = read()
+    assert fresh["code"] != first["code"] and fresh["expires_in"] == 300
+    assert read(1) == second
+    manual = api.post(BASE + "/pair", headers=auth[0]).json()
+    assert manual == read() and manual["code"] != fresh["code"]
+    assert login(fresh["code"]).status_code == 401
+    t.value += 300
+    assert read()["code"] != manual["code"]
+    assert login(manual["code"]).status_code == 401
+    assert login(second["code"]).status_code == 401
 
 
 def test_monitor_owner_paging_timers_and_permissions(env):
@@ -161,6 +198,9 @@ def test_terminal_dashboard_headless(env):
     snap = api.get(BASE).json()
 
     def transport(request):
+        if request.url.path == BASE + "/pair/current":
+            assert request.method == "POST"
+            return httpx.Response(200, json={"code": "123456ABCDEF", "expires_in": 300})
         return httpx.Response(200, json=snap)
 
     async def check():
@@ -171,6 +211,11 @@ def test_terminal_dashboard_headless(env):
             async with app.run_test(size=(120, 32)) as pilot:
                 await pilot.pause(0.2)
                 assert app.data["total"] == 8
+                display = app.board.render().plain
+                assert "https://localhost/dashboard" in display
+                assert "123456ABCDEF" in display and "Expires in 05:00" in display
+                assert "q Quit" in display and "and stop API" not in display
+                assert len(display.splitlines()) <= 28
                 assert app.board.virtual_size.height <= 28
                 assert app.board.virtual_size.width <= 120
                 await pilot.press("x")

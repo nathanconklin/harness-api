@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import ssl
+import sys
 import uuid
 from pathlib import Path
 
@@ -118,8 +119,6 @@ def main():
     if cmd == "dashboard":
         with client(args.profile) as api:
             if args.operation == "pair":
-                import sys
-
                 if not sys.stdout.isatty():
                     raise SystemExit("Use a private interactive terminal for pairing.")
                 r = api.post("harness/dashboard/pair")
@@ -131,7 +130,7 @@ def main():
             else:
                 from .terminal import Dashboard
 
-                Dashboard(api).run()
+                Dashboard(api, show_pairing=sys.stdin.isatty() and sys.stdout.isatty()).run()
         return
     if cmd == "credentials":
         import getpass

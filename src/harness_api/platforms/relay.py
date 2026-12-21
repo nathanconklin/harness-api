@@ -56,6 +56,10 @@ async def running(path):
     try:
         async with asyncio.timeout(3):
             _, writer = await asyncio.open_unix_connection(str(path))
+    except TimeoutError:
+        raise Fault(
+            504, "relay_timeout", "The private Codex relay did not accept a connection within 3s."
+        ) from None
     except ConnectionRefusedError:
         # An interrupted prior launch may have left a dead socket.
         unlink_owned(path, info)

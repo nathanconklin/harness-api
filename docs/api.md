@@ -2,7 +2,17 @@
 
 From the project root, start the live API and dashboards with `.\start.ps1` in Windows PowerShell or `./start.sh` in WSL 2. Wait for the first terminal dashboard before sending requests. Quitting that terminal stops the API. Additional launches attach to the same session. See [startup and device setup](operations.md#start-the-app).
 
-Use an HTTPS base ending in `/v1`. Application requests including discovery, file downloads and event replay require `Authorization: Bearer <HARNESS_API_KEY>`. Browser applications must call a trusted backend. The [built-in dashboard](dashboard.md) supports signed local status reads and paired private management sessions. No API key, provider login or permission belongs in a prompt.
+Use an HTTPS base ending in `/v1`. Application requests including discovery, file downloads and event replay require `Authorization: Bearer <HARNESS_API_KEY>`. Browser applications must call a trusted backend. The [built-in dashboard](dashboard.md) supports automatic local access during a launcher session, remote pairing and standalone read-only enrollment. No API key, provider login or permission belongs in a prompt.
+
+## Application API key
+
+The launcher registers `HARNESS_API_KEY` from the project-root `.env`. Press **K** in the launcher's terminal or select **API key → Reveal** in the local dashboard. Put the value in the trusted client's secret store and supply it to that process as `HARNESS_API_KEY`. The examples below read the process environment. They do not load this project's file automatically. Keep the launcher's own device credential separate.
+
+Send the key in the HTTP `Authorization` header using the Bearer scheme, including for streaming requests and calls to localhost. With an OpenAI-compatible SDK, pass the raw key as `api_key`. Missing or invalid credentials return HTTP 401. An operation outside the key's permissions returns HTTP 403.
+
+The application key supports model and capability discovery, Codex Chat Completions and Responses, client function results, and image generation when enabled. It can create, list, read and continue its own conversations and read their items and responses. All clients using this key share that history. Personal conversations are hidden from these clients. The owner can still monitor application sessions. Rotation preserves history and retry records on the same installation.
+
+Use a device key with the appropriate policy for file access, underlying model overrides, approvals, run controls, dashboard access or the public mTLS listener. See [application key management](operations.md#application-key).
 
 ## SDK quick check
 
@@ -27,6 +37,10 @@ Select any available text ID with `HARNESS_ROUTE`. Set `HARNESS_UNDERLYING_MODEL
 | `harness-api-codex-image` | Dedicated Codex image task | Images generations |
 
 Use `GET /models` and `GET /models/{id}`. The latter accepts aliases such as `harness-api-agy` and `harness-api/codex`. Only canonical names appear in the list. `GET /harness/capabilities` includes the actual profile, simulation flag, defaults, settings, allowed choices and verified features for this key. Live discovery includes only approved Codex CLI routes. The simulator can exercise all four routes if allowed by policy. The sample policy selects the two Codex routes. Model names such as `mock-codex-alt` are fixture-only.
+
+For live Codex text routes, `models[].managed_tools` in the capability response lists the eligible tool names by mode (`normal`, `plan`, `goal`). The list reflects deployment exclusions and qualified features. Individual requests can further limit availability. For example, `harness_view_image` needs an attached image. External reads require an exact approval. Image routes and fixture adapters return an empty mapping.
+
+Check `models[].features` for `client_tools` before declaring functions. Administrators can disable client functions independently. Requests for administratively disabled functions return HTTP 403 with `tool_not_authorized`. See [managed tool authorization](isolation.md#managed-tool-authorization).
 
 ## Binding and routing
 
@@ -81,7 +95,9 @@ All paths below are relative to `/v1`. Collection pages use `limit` and `after` 
 | Method and path | Behavior |
 | --- | --- |
 | GET `/harness/dashboard`, GET `/harness/dashboard/history` | Paged status or 24-hour lifecycle history using `page` and `limit`. Reads never renew idle timers |
-| POST `/harness/dashboard/pair` | Issue one short-lived code from an authorized CLI client. Local read-only access cannot issue codes |
+| POST `/harness/dashboard/pair` | Replace the calling device key's pairing code. Requires a private API key with dashboard and conversation read scopes |
+| POST `/harness/dashboard/pair/current` | Return the same key's active single-use `code` and remaining `expires_in` seconds, issuing a five-minute code if needed. Both pairing endpoints reject browser sessions |
+| POST `/harness/dashboard/client-key/reveal` | Returns the application key only to the launching device key on local HTTPS or the automatic local dashboard with its origin and CSRF checks. Responses use `no-store` |
 | POST `/chat/completions` | Text messages with user, assistant, system and developer roles, file IDs, optional function calls and matching tool messages, JSON or SSE |
 | POST `/responses`, GET `/responses/{id}` | String or message input, instructions, file IDs, single function call continuation, persisted result, JSON or SSE |
 | POST `/conversations`, GET/POST/DELETE `/conversations/{cid}` | Create, retrieve, replace metadata, delete with current revision |
@@ -180,7 +196,18 @@ POSTs settle synchronously and return the same status shape as detail. Include a
 
 ## Images and the existing chatbot
 
-POST `/images/generations` with a nonempty prompt. Allow one opaque PNG, `size=auto` or `1024x1024`, `quality=auto`, `stream=false`. Explicit 1024 square output fits and pads on white as needed. Unsupported formats, compression, partial images, image edits, image reasoning overrides and the Responses image generation tool are rejected. The Codex controller must deliver a completed inline result for the current thread, turn and item. The gateway validates and stores it under `artifacts/<run_id>/image-1.png`, then returns `created` and `data[0].b64_json`. In simulation this is a deterministic blue test image. Retry identical requests with the same idempotency key to retrieve the existing result.
+Use `harness-api-codex-image` as the public model ID. A successful [image qualification](operations.md#qualify-image-generation) for `gpt-image-2` also enables that alias. `GET /models` lists the canonical model once. `GET /models/gpt-image-2` resolves to the same model for an authorized client.
+
+```python
+import base64
+
+result = client.images.generate(
+    model="gpt-image-2", prompt="A watercolor of a hillside", size="1024x1024", n=1
+)
+png = base64.b64decode(result.data[0].b64_json, validate=True)
+```
+
+POST `/images/generations` with a nonempty prompt. Allow one opaque PNG, `size=auto` or `1024x1024`, `quality=auto`, `stream=false`. Explicit 1024 square output fits and pads on white as needed. Unsupported formats, compression, partial images, image edits, image reasoning overrides and the Responses image generation tool are rejected. Harness requires a matching Codex turn and one new, complete image in the active session’s private output directory. The gateway validates and stores it under `artifacts/<run_id>/image-1.png`, then returns `created` and `data[0].b64_json`. In simulation this is a deterministic blue test image. Retry identical requests with the same idempotency key to retrieve the existing result.
 
 The [chatbot registry example](../examples/chatbot/registry.env.example) is for server-side configuration only. Merge IDs with the existing lists and choose defaults intentionally. Use a separate key with the chatbot policy. Keep TLS verification enabled and legacy search disabled. Merge the DNS name into ALLOWED_PROVIDER_HOSTS. Qualify the configured reasoning effort, tokenizer, client tools and image route first. The Chat bridge accepts native function calling for document_search, document_read and python_analysis. The trusted client executes the requested tool and submits its actual result with the original assistant call. The gateway does not run browser-supplied Python. Browser and adjacent application integration still require an end-to-end check.
 

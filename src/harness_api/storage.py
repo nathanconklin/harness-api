@@ -43,9 +43,9 @@ PRAGMA user_version=2;
 """
 
 
-def atomic(path: Path, data: bytes):
+def atomic(path: Path, data: bytes, *, prefix=None):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, name = tempfile.mkstemp(dir=path.parent)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=prefix)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -130,7 +130,7 @@ class Store:
     def audit(self, kid, action, resource="", outcome="ok"):
         self.sql("INSERT INTO audit VALUES(?,?,?,?,?)", self.clock.now(), kid, action, resource, outcome)
 
-    def new(self, owner, model=None, metadata=None):
+    def new(self, owner, model=None, metadata=None, *, application=False):
         cid = uid("conv")
         c = dict(
             id=cid,
@@ -148,6 +148,9 @@ class Store:
             recovery=None,
             workspace_version=0,
         )
+        if application:
+            # Server-only marker, separate from editable metadata and portable history.
+            c["application"] = True
         for sub in ("workspace/uploads", "workspace/artifacts", "context", "sessions", "state", "events"):
             (self.root / "conversations" / cid / sub).mkdir(parents=True, mode=0o700)
         self.sql("INSERT INTO conversations VALUES(?,?,?,?,?)", cid, owner, 0, self.clock.now(), encode(c))
@@ -159,6 +162,13 @@ class Store:
             "SELECT data FROM conversations WHERE id=? AND (? IS NULL OR owner=?)", cid, owner, owner
         ).fetchone()
         return json.loads(found(row)[0])
+
+    def conversation_for(self, who, cid):
+        c = self.conv(cid, who.owner)
+        require(
+            not who.application or c.get("application") is True, 404, "not_found", "Resource not found."
+        )
+        return c
 
     def save(self, c, touch=True):
         old = c["rev"]

@@ -21,6 +21,14 @@ if ($Dashboard -or $Launcher) {
     if ($status.enrollment -isnot [bool]) {throw 'Local access check failed.'}
     Write-Output "Windows reached the local dashboard over HTTPS. Enrollment open = $($status.enrollment)"
     if ($Launcher) {
+        $headers = @{ Origin=$origin; 'X-Harness-Local-Dashboard'='1' }
+        $session = Invoke-RestMethod -Uri "$origin/dashboard/session" -MaximumRedirection 0 `
+            -Headers $headers -TimeoutSec 10
+        if ($session.mode -ne 'launcher' -or -not $session.csrf) {throw 'Local launcher access failed.'}
+        $snapshot = Invoke-RestMethod -Uri "$origin/v1/harness/dashboard" -MaximumRedirection 0 `
+            -Headers $headers -TimeoutSec 10
+        if ($null -eq $snapshot.counts) {throw 'Local dashboard read failed.'}
+        Write-Output 'Windows opened the launcher dashboard without a device key or pairing code.'
         [void](Read-Host 'Quit the dashboard with Q or close its window, then press Enter here')
         $check = @'
 import fcntl, pathlib, socket, sys, time

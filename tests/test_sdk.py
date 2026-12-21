@@ -1,6 +1,7 @@
 import base64
 
 import openai
+import pytest
 
 if int(openai.__version__.split(".")[0]) >= 3:
     import httpx2 as httpx
@@ -54,3 +55,51 @@ def test_official_python_sdk(env):
             assert base64.b64decode(generated.data[0].b64_json).startswith(b"\x89PNG")
 
     client.runner.run(run())
+
+
+def test_image_model_alias_requires_matching_qualification(env):
+    from harness_api import application_key
+    from harness_api.config import CODEX_DEFAULT_IMAGE, IMAGE
+
+    client, svc, _, _ = env
+    application_key.setup(svc.auth, "alice", None)
+    registry = svc.router.registry
+    report = registry.reports[IMAGE]
+
+    async def check():
+        async with openai.AsyncOpenAI(
+            api_key=application_key.reveal(svc.auth, "alice"),
+            base_url="https://localhost/v1/",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.ASGITransport(app=client.client._transport.app)),
+        ) as sdk:
+            with pytest.raises(openai.BadRequestError):
+                await sdk.images.generate(model=CODEX_DEFAULT_IMAGE, prompt="test")
+            report["image_generator"] = CODEX_DEFAULT_IMAGE
+            svc.cfg.harnesses["codex"].image_generator = CODEX_DEFAULT_IMAGE
+            assert (await sdk.models.retrieve(CODEX_DEFAULT_IMAGE)).id == IMAGE
+            ids = [m.id for m in (await sdk.models.list()).data]
+            assert ids.count(IMAGE) == 1 and CODEX_DEFAULT_IMAGE not in ids
+            for model in (IMAGE, CODEX_DEFAULT_IMAGE):
+                request = dict(
+                    model=model,
+                    prompt="sky",
+                    size="1024x1024",
+                    n=1,
+                    output_format="png",
+                    extra_headers={"Idempotency-Key": model},
+                )
+                answer = await sdk.images.generate(**request)
+                assert base64.b64decode(answer.data[0].b64_json).startswith(b"\x89PNG")
+                retry = await sdk.images.generate(**request)
+                assert retry.data[0].b64_json == answer.data[0].b64_json
+            assert len(registry.commands) == 2
+            with pytest.raises(openai.BadRequestError):
+                await sdk.responses.create(model=CODEX_DEFAULT_IMAGE, input="test")
+            registry.reports.pop(IMAGE)
+            with pytest.raises(openai.NotFoundError):
+                await sdk.models.retrieve(CODEX_DEFAULT_IMAGE)
+            with pytest.raises(openai.BadRequestError):
+                await sdk.images.generate(model=CODEX_DEFAULT_IMAGE, prompt="test")
+
+    client.runner.run(check())

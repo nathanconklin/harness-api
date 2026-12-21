@@ -9,6 +9,7 @@ Open an interactive terminal in the repository root. Both commands launch the sa
 | Start or attach | `.\start.ps1` | `./start.sh` |
 | Choose a distribution | `.\start.ps1 -Distribution Ubuntu` | Open that distribution and run `./start.sh` |
 | Choose a private installation | `.\start.ps1 -WslRuntimeRoot /home/alex/harness` | `./start.sh --root /home/alex/harness` |
+| Qualify images only and exit with the app stopped | `.\start.ps1 -QualifyImage` | `./start.sh --qualify-image` |
 | Repeat guided checks with the app stopped | `.\start.ps1 -Qualify` | `./start.sh --qualify` |
 
 PowerShell uses Ubuntu by default and supports `-NewWindow` to open a separate dashboard window. WSL uses the current distribution directly. The default installation is `~/.local/share/harness-api` in the Linux user's home. In WSL, `--root` overrides `HARNESS_HOME`. Choose the same distribution, user and absolute Linux path in both shells to share setup, credentials and a running session.
@@ -22,8 +23,9 @@ PowerShell uses Ubuntu by default and supports `-NewWindow` to open a separate d
 1. In WSL 2, provide Python 3.12+ with venv, bubblewrap, `flock` from util-linux, an active systemd user manager and delegated cgroup v2 controllers. The launcher uses a temporary foreground unit with `DelegateSubgroup=harness-supervisor`. Check `systemctl --user status` and the [isolation prerequisites](isolation.md#wsl-2-and-linux) if delegation fails.
 2. Run the launch command. It installs missing launcher components and creates private configuration in the selected Linux base. A generated template is completed interactively. An existing configured installation keeps its settings. Keep the base and its private subdirectory owned by your WSL user with permissions 0700.
 3. Supply the WSL paths to a certificate for localhost, its private key and optionally the issuing CA bundle. Alternatively, press Enter to generate a one-year, local-only certificate. The terminal trusts the generated `private/localhost.pem` via `server.dashboard_ca`. For browser or SDK access, explicitly trust that public certificate in the client or use a certificate from an issuer your clients already trust. Never distribute `localhost.key` or disable certificate verification. A private VPN needs its own matching DNS name and certificate.
-4. Choose `auto` at the qualification prompt. Follow [guided live checks](isolation.md#guided-live-checks). You can also supply an existing reviewed text report and select one of its verified model and effort pairs. Guided setup can qualify multiple pairs, input images and the optional image route. If login is missing, use the command shown to sign in privately in WSL, then repeat the launcher. No credentials belong in this repository.
-5. On a new database, choose the first owner name. The terminal receives a personal device key in `private/dashboard.key` (0600). For an existing database, supply an active device key when prompted. The underlying `harness-admin start` checks its own `HARNESS_API_KEY`, the saved file and the local HTTPS origin's OS keyring in that order. Require model discovery, conversation reads, dashboard reads and access to the default Codex model. Use [separate device keys](#tls-and-credentials) for other applications. Keep credentials outside the repository.
+4. Choose `auto` for [guided live checks](isolation.md#guided-live-checks) or supply a reviewed text report. Guided setup offers editable defaults of `gpt-6.3-astra`, `xhigh` and `gpt-image-2`. Type `skip` at the image prompt to omit generation. Typing `test` authorizes all selected checks, including any image generation. Review the results before typing `approve`. If login is missing, use the displayed command in WSL, then repeat the launcher. Keep provider credentials outside this repository.
+5. On a new database, choose the first owner name. The terminal receives a personal device key in `private/dashboard.key` (0600). For an existing database, supply an active device key when prompted. The underlying `harness-admin start` checks its own `HARNESS_API_KEY`, the saved file and the local HTTPS origin's OS keyring in that order. Require model discovery, conversation reads, dashboard reads and access to the default Codex model. Keep this device key outside the repository.
+6. The launcher sets up the [application key](#application-key) for that owner. When it finds an existing `.env` key on a new installation, check the file's source and the displayed owner before typing `yes`. The prompt shows only part of the public ID. Declining leaves the key unregistered and allows the device dashboard to continue.
 
 ### Readiness and recovery
 
@@ -33,11 +35,70 @@ A startup test runs a single isolated text turn without project tools, using the
 | --- | --- |
 | PowerShell unavailable from WSL | In the checkout, run `./start.sh` directly. If executable permissions were lost, use `bash ./start.sh`. |
 | Cannot connect to the user bus | Check `systemctl --user status` in an interactive WSL 2 terminal with systemd enabled. A restricted terminal may deny access to the bus. |
+| `sandbox_error` during isolated Bash checks | The local Bubblewrap test failed before any model request. Run the updated launcher from a normal WSL terminal. It refreshes an outdated controller and the worker together. Check the displayed namespace or loopback error and the [WSL prerequisites](isolation.md#wsl-2-and-linux). Keep isolation enabled. |
+| An earlier version printed “Local HTTPS check failed” immediately after “Checking Codex” | Rerun the updated launcher. The first request now triggers Codex 0.179.0's deferred startup hook. The terminal reports the active step and separates Codex failures from local HTTPS discovery. |
+| `codex_start_timeout` or `codex_terminal_timeout` | Check the reviewed native executable, dedicated login and CLI version. The launcher must see a usable editor before sending the first request. |
+| `codex_hook_timeout` or `codex_hook_failed` | Check which managed hook was missing or whether Codex reported a hook error. Review the controller and Codex versions, then run `./start.sh --qualify` after correcting the problem. The launcher never repeats an uncertain submission. |
+| `codex_interrupted` | Codex ended the active turn without a confirmed answer. Check the last successful step and any provider or tool warning in the [private failure summary](#private-codex-failure-summary). |
+| `session_mismatch` on a second `SessionStart` with `source=startup` after `UserPromptSubmit` | Run `./start.sh` or `.\start.ps1` from the updated checkout. The launcher refreshes the controller. Review its new hash during setup. The controller now blocks a secondary startup while the original turn continues. |
+| Other `session_mismatch`, `turn_mismatch`, `codex_duplicate_session` or `codex_duplicate_submit` | Check the rejected hook and reason in the summary. Compare the reviewed controller and Codex versions with the installed versions. The launcher stops on unexpected identities or a second submission. |
+| `codex_login`, `codex_connection` or `relay_timeout` | Check the dedicated WSL sign-in and private provider relay. Verify the provider is reachable from WSL. |
+| `codex_reply_timeout` | Codex confirmed submission but the expected answer did not arrive in time. Check provider availability, account capacity and model selection. |
 | Port or supervisor in use | Check the WSL distribution, Linux user and installation path. Stop a conflicting server normally. Do not remove the lock file. |
 | Login, isolation, qualification or relay failure | Check the dedicated profile, pins and report with `harness-admin doctor`. Confirm the user manager and provider connection work. A private relay already running for that profile is reused. |
 | Missing, late or wrong reply | Check the account, model, network and quota. Retry with `.\start.ps1` or `./start.sh` after fixing the cause. There is no automatic retry or fixture fallback. |
 | Local TLS or key failure | Verify the certificate covers localhost and the CA bundle is correct. Replace expired or revoked device credentials using the CLI. Move a stale dashboard key out of the private directory to prompt again. Restore a lost verifier from backup. |
-| App updated in the checkout | Stop the session and rerun the [bootstrap](#host-layout) for the same base to update an installed package. |
+| App updated in the checkout | Stop the session and run the usual start command. Changes to the controller, CLI adapter, tool definitions, probe or setup template trigger a package refresh. A new managed controller hash requires review and requalification. Other package changes can be installed with [bootstrap](#host-layout). |
+
+### Qualify image generation
+
+Stop the first terminal with **Q**. In the same installation, run `.\start.ps1 -QualifyImage` in PowerShell or `./start.sh --qualify-image` in WSL. The launcher checks your saved text and isolation evidence, Codex executable, controller, dedicated login and configured generator. If these checks are stale or the generator was skipped, repeat [guided qualification](isolation.md#guided-live-checks) with images selected.
+
+1. Review the displayed generator and model. Type `test` to authorize one live image request. This uses provider capacity.
+2. Check for one completed turn and a positive `image_bytes` count. Type `approve` to save the new image qualification. Declining or failing leaves the active report unchanged.
+3. The command exits. Start the app normally. The authenticated model list should include `harness-api-codex-image`. When qualified with `gpt-image-2`, either name works for [image requests](api.md#images-and-the-existing-chatbot).
+
+If the disposable probe fails, inspect the private summary in WSL.
+
+```bash
+cat "${HARNESS_HOME:-$HOME/.local/share/harness-api}/private/last-image-failure.json"
+```
+
+The summary records hook checks, timing, whether the session directory existed, PNG counts and any available tool status. An unconfirmed invocation means the probe could not establish whether the tool ran. Only a validated image can qualify the route. The next successful image check clears this summary. Ordinary startup leaves it in place.
+
+| Failure | Check |
+| --- | --- |
+| `image_tool_unavailable`, `image_tool_failed` | Check the selected Codex model and whether its native image tool is available. |
+| `image_provider_denied`, `codex_capacity` | Check access for the dedicated login and its image limits. |
+| `image_directory_missing`, `image_missing` | Check `image.invocation` and `image.save_reported` if present. Codex did not leave a new PNG in the active session directory. |
+| `image_ambiguous` | Review the original attempt. Harness cannot safely select a single new PNG. |
+| `invalid_image`, `image_timeout` | Check the available disk space, image limits and whether the file finished writing. |
+
+### Codex tool checks
+
+For [managed tool settings](isolation.md#managed-tool-authorization), edit the private installation's `harness.yaml` and requalify while stopped. Keep the isolated controller read-only and leave its CLI approval prompts disabled.
+
+| Failure | Check |
+| --- | --- |
+| `codex_tools` | Confirm that the installed controller matches the reviewed release and its MCP server can start. |
+| `missing_tools` | The probe did not confirm both the progress update and required workspace command. Check the supported Codex version and generated per-tool approvals. The optional hint distinguishes provider reports of an unavailable catalog, missing tool, denied invocation or call error. Only broker events count as evidence of execution. |
+| `tool_session_rejected` | A call failed the active session or turn check. Check controller compatibility with the CLI's session metadata. |
+| `tool_not_authorized` | Check exclusions, the run mode and declared client functions. An unregistered call cannot reach a handler. |
+| `probe_failed` | The expected marker or image was missing. Inspect the last successful step, model selection and provider availability. |
+
+The launcher never infers approval from a terminal message. After correcting the cause, run `./start.sh --qualify` and review the evidence before saving it.
+
+### Private Codex failure summary
+
+If a required live text probe or the routine startup prompt fails, the owner terminal shows the elapsed time and last confirmed step. The launcher keeps one owner-only report in `private/last-codex-failure.json` under the WSL installation. To inspect it from WSL using the default installation or `HARNESS_HOME`, run
+
+```bash
+cat "${HARNESS_HOME:-$HOME/.local/share/harness-api}/private/last-codex-failure.json"
+```
+
+The report includes the time, CLI version, controller hash prefix, failure code, any recognized diagnostic hint and up to 32 recent events. Match flags describe how the hook compared with the expected session and turn. A `secondary_start_blocked` entry means the controller turned away another session during the active request. Look at the report's `error` field for the reason the check eventually stopped.
+
+The report excludes prompts, replies, tool arguments, identifiers, credentials and terminal contents. Each new failure replaces the file. A successful required Codex check clears it. Optional qualification results stay in the existing review report.
 
 ## Host layout
 
@@ -68,7 +129,28 @@ To upgrade, drain, stop, back up, then install the new package into a clean envi
 
 ## Monitoring
 
-Follow the [dashboard guide](dashboard.md) to enroll a local read-only browser, pair a remote browser or run the terminal monitor. Existing installation policies must explicitly grant `dashboard:read` and `conversations:read`. Add `dashboard:host` only for operators permitted to observe other Codex terminals under the WSL service account. Review command access separately. A server restart clears paired sessions. Local enrollment persists in the existing database. Review trusted browsers with `harness-admin browser list` after a restore and revoke any obsolete entries.
+With either launcher, the [localhost dashboard](https://localhost:9443/dashboard) automatically provides the first terminal's dashboard permissions. This includes other users and processes on the same computer. A TCP tunnel can present remote requests as local, even in `personal_vpn` mode. Keep this listener private. Protect terminal screens and recordings because every interactive dashboard displays a single-use pairing code. See the [dashboard guide](dashboard.md) for access checks, remote pairing and optional read-only enrollment for standalone servers.
+
+Existing installation policies must explicitly grant `dashboard:read` and `conversations:read`. Add `dashboard:host` only for operators permitted to observe other Codex terminals under the WSL service account. Review command access separately. A server restart clears paired sessions. Local enrollment persists in the existing database. Review trusted browsers with `harness-admin browser list` after a restore and revoke any obsolete entries.
+
+## Application key
+
+The private launcher manages one application key per installation in `<project_root>/.env`. Check `project_root` in the installation's `harness.yaml` if you move the checkout. On first setup a missing or empty `HARNESS_API_KEY` causes the launcher to generate and register a random key. An existing registration is reused on restart. The database stores a verifier. Each reveal checks the file against the active registration.
+
+**Protect the file.** Use a regular, private UTF-8 file up to 64 KiB with one literal `HARNESS_API_KEY` assignment. On Linux use mode 0600. On a Windows-mounted checkout, restrict Windows file and directory permissions to trusted accounts. Git ignores `.env` and its temporary files. Only the blank [template](../.env.example) belongs in version control. The launcher reads this one setting without exporting it to the shell. Supply it explicitly to [trusted clients](api.md#application-api-key).
+
+**Keep the same key across deployments.** Preserve the file and the installation's private data during upgrades. A fresh checkout or built package has no secret. To reuse the key on a new installation, transfer `.env` privately to its configured project root before setup and confirm the import once. A new database starts with its own history and revocations. Share a key only with installations that should accept the same clients.
+
+For a standalone server, register the key explicitly in a private terminal with the installed runtime and configuration selected. Use the same setup command to confirm an intentional replacement with a fresh key from a different file.
+
+```bash
+harness-admin owner list
+harness-admin key setup-env --owner '<owner_id>'
+```
+
+Run `harness-admin key rotate-env` to generate a replacement, update `.env` and revoke the old key on this installation. Update clients and revoke the old key on every other installation that accepted it. For immediate revocation use `harness-admin key list` and `harness-admin key revoke --key-id '<public_id>'` for the `env-application` entry.
+
+If the file is lost or changed, the registered key remains valid until revoked. Restore the matching file or rotate after moving a mismatched file somewhere private. A revoked key cannot be imported again on that installation. After restoring an encrypted database backup, issue fresh device credentials and rotate the application key if one was registered.
 
 ## TLS and credentials
 

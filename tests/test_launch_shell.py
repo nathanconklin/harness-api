@@ -1,6 +1,7 @@
 """Exercise the shared launcher in a terminal without WSL interop or a live model."""
 
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,8 @@ import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="WSL shell launcher")
 ENTRY = Path(__file__).resolve().parents[1] / "start.sh"
+CONTROLLER = ENTRY.parent / "scripts/codex-cli-linux.py"
+TEMPLATE = ENTRY.parent / "config/harness.example.yaml"
 
 
 def executable(path, commands):
@@ -77,6 +80,10 @@ def test_foreground_terminal_launch(launch, tmp_path, mode):
     base.mkdir(mode=0o700, parents=True)
     runtime = base / "runtime/bin"
     runtime.mkdir(parents=True)
+    installed = base / "runtime/share/harness-api/codex-cli-linux.py"
+    installed.parent.mkdir(parents=True)
+    shutil.copyfile(CONTROLLER, installed)
+    shutil.copyfile(TEMPLATE, installed.parent / TEMPLATE.name)
     (base / "harness.yaml").touch()
     executable(runtime / "python", '[[ "$1" == "-I" && "$2" == "-c" ]]')
     executable(runtime / "harness-admin", "exit 92")
@@ -109,10 +116,24 @@ def test_reject_invalid_launch_before_install(launch, tmp_path):
 
 
 @pytest.mark.skipif(not Path("/usr/bin/bwrap").exists(), reason="WSL bubblewrap prerequisite")
-def test_simultaneous_first_launch_installs_once(launch, tmp_path):
+@pytest.mark.parametrize("upgrade", [None, CONTROLLER, TEMPLATE])
+def test_simultaneous_launch_installs_once(launch, tmp_path, upgrade):
     # Keep the real bootstrap and installation lock. Substitute the venv and pip
     # so that no provider, network or systemd user manager is needed.
     commands = tmp_path / "bin"
+    base = tmp_path / ".local/share/harness-api"
+    installed = base / "runtime/share/harness-api/codex-cli-linux.py"
+    if upgrade:
+        base.mkdir(mode=0o700, parents=True)
+        (base / "private").mkdir(mode=0o700)
+        (base / "harness.yaml").write_text("existing settings")
+        installed.parent.mkdir(parents=True)
+        for source in (CONTROLLER, TEMPLATE):
+            shutil.copyfile(source, installed.parent / source.name)
+        (installed.parent / upgrade.name).write_text("outdated package file")
+        (base / "runtime/bin").mkdir()
+        executable(base / "runtime/bin/harness-admin", "exit 0")
+        executable(base / "runtime/bin/python", "exit 0")
     executable(commands / "wslpath", 'echo "$HOME"')
     executable(
         commands / "python3",
@@ -123,11 +144,20 @@ def test_simultaneous_first_launch_installs_once(launch, tmp_path):
         echo install >> "$HOME/installs"
         sleep 0.15
         mkdir -p "$3/bin"
-        ln -s /bin/true "$3/bin/harness-admin"
+        ln -sf /bin/true "$3/bin/harness-admin"
         cp "$HOME/bin/venv-python" "$3/bin/python"
         """,
     )
-    executable(commands / "venv-python", 'if [[ "$1" == "-" ]]; then touch "$3/harness.yaml"; fi')
+    executable(
+        commands / "venv-python",
+        """
+        if [[ "$1" == "-" ]]; then touch "$3/harness.yaml"; fi
+        if [[ "$1" == "-m" && "$2" == "pip" ]]; then
+            mkdir -p "$HARNESS_HOME/runtime/share/harness-api"
+            cp "$5/scripts/codex-cli-linux.py" "$5/config/harness.example.yaml" "$HARNESS_HOME/runtime/share/harness-api/"
+        fi
+        """,
+    )
     executable(commands / "systemd-run", '[[ -f "$HOME/.local/share/harness-api/harness.yaml" ]]')
     with ThreadPoolExecutor(max_workers=2) as pool:
         direct = pool.submit(launch)
@@ -136,3 +166,7 @@ def test_simultaneous_first_launch_installs_once(launch, tmp_path):
             result, _ = future.result()
             assert result.returncode == 0, result.stderr
     assert (tmp_path / "installs").read_text().splitlines() == ["install"]
+    assert installed.read_bytes() == CONTROLLER.read_bytes()
+    assert (installed.parent / TEMPLATE.name).read_bytes() == TEMPLATE.read_bytes()
+    if upgrade:
+        assert (base / "harness.yaml").read_text() == "existing settings"

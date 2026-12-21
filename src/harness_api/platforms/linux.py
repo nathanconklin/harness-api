@@ -35,6 +35,8 @@ def command(workspace, argv, readonly):
     args = [
         "/usr/bin/bwrap",
         "--unshare-all",
+        # --unshare-all only tries a user namespace. --disable-userns requires one.
+        "--unshare-user",
         "--die-with-parent",
         "--new-session",
         "--disable-userns",
@@ -127,6 +129,22 @@ class Group:
             self.root.rmdir()
 
 
+def sandbox_message(output):
+    # A command can also print a line starting with "bwrap:". Never forward raw
+    # process output or host paths through the API.
+    if output.startswith("bwrap: --disable-userns requires --unshare-user"):
+        return "Bubblewrap requires --unshare-user with --disable-userns. Update the installed launcher."
+    if output.startswith("bwrap: loopback:"):
+        return "Bubblewrap could not configure isolated loopback. Check WSL network namespace permissions."
+    if output.startswith(("bwrap: Creating new namespace failed", "bwrap: No permissions to create")):
+        return "Bubblewrap could not create a namespace. Check WSL user namespace support and permissions."
+    if output.startswith("bwrap: Unknown option"):
+        return "The installed Bubblewrap lacks a required option. Check /usr/bin/bwrap --version."
+    return (
+        "Bubblewrap failed to start the sandbox. Check the WSL isolation requirements in docs/isolation.md."
+    )
+
+
 async def execute(cfg, workspace, argv, readonly):
     args = command(workspace, argv, readonly)
     group = Group(cfg.isolation)
@@ -151,7 +169,7 @@ async def execute(cfg, workspace, argv, readonly):
             status = await proc.wait()
             text = chunks.decode(errors="replace")
             if status and text.startswith("bwrap:"):
-                raise Fault(503, "sandbox_error", "Sandbox startup failed. Inspect platform qualification.")
+                raise Fault(503, "sandbox_error", sandbox_message(text))
             check_content(text)
             return {"exit_code": status, "output": text}
     finally:

@@ -1,6 +1,9 @@
 """Keyboard-friendly monitor backed by the same paged snapshot as the web client."""
 
 import asyncio
+import math
+import re
+import time
 import uuid
 from datetime import datetime
 
@@ -11,6 +14,9 @@ from textual.containers import VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
+from .security import TOKEN
+
+REVEAL_SECONDS = 30
 COLORS = {
     "working": "#60e6ae",
     "idle": "#7dacff",
@@ -36,7 +42,17 @@ def elapsed(n):
     return f"{n // 3600:02}:{n // 60 % 60:02}:{n % 60:02}" if n is not None else "—"
 
 
-def render(data, index, dashboard_url=None, *, attached=False):
+def render(
+    data,
+    index,
+    dashboard_url=None,
+    *,
+    attached=False,
+    standalone=False,
+    pairing=None,
+    api_key=None,
+    width=120,
+):
     text = Text(no_wrap=True, overflow="ellipsis")
     pages = max(1, (data["total"] + data["limit"] - 1) // data["limit"])
     text.append("  HARNESS API   ", style="bold #73e1c9")
@@ -44,6 +60,27 @@ def render(data, index, dashboard_url=None, *, attached=False):
     text.append(
         f"{data['profile'].upper()}  /  {mode}     Updated {stamp(data['as_of'])}      Page {data['page']}/{pages}\n\n"
     )
+    if dashboard_url:
+        text.append("  Web Dashboard   ", style="#9baaba")
+        text.append(dashboard_url + "\n", style="#73e1c9")
+        text.append("  Pairing Code    ", style="#9baaba")
+        if pairing:
+            code, seconds = pairing
+            text.append(code, style="bold #ffc570")
+            text.append(f"    Expires in {seconds // 60:02}:{seconds % 60:02}", style="#9baaba")
+        else:
+            text.append("Unavailable", style="#9baaba")
+        if not standalone:
+            text.append("\n  API Key         ", style="#9baaba")
+            if api_key and width < 18 + len(api_key) + 12:
+                # The board normally truncates long lines. Show the entire key on narrow screens.
+                text.append("[K] Hide", style="#73e1c9")
+                for start in range(0, len(api_key), width):
+                    text.append("\n" + api_key[start : start + width], style="#edf3f9")
+            else:
+                text.append(api_key or "hapi_••••••••••••", style="#edf3f9")
+                text.append("    [K] Hide" if api_key else "    [K] Reveal for 30s", style="#73e1c9")
+        text.append("\n\n")
     for status in ("running", "working", "idle", "paused", "waiting", "external"):
         label = "Standalone" if status == "external" else status.title()
         text.append(f"  ● {label} {data['counts'][status]}   ", style="bold " + COLORS[status])
@@ -89,10 +126,10 @@ def render(data, index, dashboard_url=None, *, attached=False):
         text.append(f"  {stamp(e['at'])}    {e['id'][-8:]}    {e['event']}   {e['reason'] or ''}\n")
     text.append("\n  ↑↓ Select     ←→ Page     ", style="#9baaba")
     if attached:
-        text.append("Attached   q Detach    " + (dashboard_url or ""), style="#73e1c9")
-    elif dashboard_url:
+        text.append("Attached   q Detach", style="#73e1c9")
+    elif dashboard_url and not standalone:
         text.append("q Quit", style="#9baaba")
-        text.append(" and stop API    " + dashboard_url, style="#73e1c9")
+        text.append(" and stop API", style="#73e1c9")
     else:
         text.append("q Quit", style="#9baaba")
     if data["host_monitoring"] is False:
@@ -132,12 +169,18 @@ class Dashboard(App):
         ("down", "move(1)", "Down"),
         ("left", "page(-1)", "Previous"),
         ("right", "page(1)", "Next"),
+        ("k", "toggle_key", "Reveal or hide application key"),
     ] + [(key, f"control('{action}')", action) for key, action in KEYS.items()]
 
-    def __init__(self, api, *, dashboard_url=None, ready=None, attached=False):
+    def __init__(self, api, *, dashboard_url=None, ready=None, attached=False, show_pairing=True):
         super().__init__()
         self.api = api
-        self.dashboard_url = dashboard_url
+        self.standalone = dashboard_url is None
+        self.dashboard_url = dashboard_url or str(api.base_url.copy_with(path="/dashboard"))
+        self.show_pairing = show_pairing
+        self.pairing = None
+        self.revealed_key = None
+        self.hide_timer = None
         self.attached = attached
         self.ready = ready
         self.data = None
@@ -177,25 +220,100 @@ class Dashboard(App):
             if not new["data"] and self.page > 1:
                 self.page = 1
                 self.stale = True
+                self.hide_key()
                 return
+            first = self.data is None
             self.data = new
             if self.stale:
                 self.notice.update("")
             self.stale = False
             self.paint()
-            if self.ready:
-                self.call_after_refresh(self.ready)
-                self.ready = None
+            if first:
+                self.call_after_refresh(self.connected)
         except httpx.HTTPError:
             self.stale = True
+            self.pairing = None
+            self.hide_key()
+            if self.data:
+                self.paint()
             self.notice.update(
                 "  Disconnected · stale data. Controls disabled. Check credentials and connectivity."
             )
         finally:
             self.busy = False
 
+    def connected(self):
+        # The owner opens the startup gate after the first render. Pairing POSTs
+        # must wait for that gate and must never block dashboard polling.
+        if self.ready:
+            self.ready()
+            self.ready = None
+        if self.show_pairing:
+            self.run_worker(self.watch_pairing)
+
+    async def watch_pairing(self):
+        while True:
+            if not self.stale:
+                try:
+                    response = await self.request("POST", "harness/dashboard/pair/current", timeout=3)
+                    packet = response.raise_for_status().json()
+                    code, seconds = packet["code"], packet["expires_in"]
+                    if not re.fullmatch("[0-9A-F]{12}", code) or type(seconds) is not int or seconds <= 0:
+                        raise ValueError
+                    if not self.stale:
+                        self.pairing = (code, time.monotonic() + seconds)
+                except (httpx.HTTPError, ValueError, TypeError, KeyError):
+                    self.pairing = None
+                self.paint()
+            await asyncio.sleep(2)
+
     def paint(self):
-        self.board.update(render(self.data, self.index, self.dashboard_url, attached=self.attached))
+        pairing = None
+        if self.pairing and not self.stale:
+            code, expires = self.pairing
+            seconds = math.ceil(expires - time.monotonic())
+            if seconds > 0:
+                pairing = (code, seconds)
+        self.board.update(
+            render(
+                self.data,
+                self.index,
+                self.dashboard_url,
+                attached=self.attached,
+                standalone=self.standalone,
+                pairing=pairing,
+                api_key=self.revealed_key,
+                width=self.board.size.width or 120,
+            )
+        )
+
+    def hide_key(self):
+        if self.hide_timer:
+            self.hide_timer.stop()
+            self.hide_timer = None
+        if self.revealed_key:
+            self.revealed_key = None
+            self.paint()
+
+    async def action_toggle_key(self):
+        if self.revealed_key:
+            self.hide_key()
+            return
+        if self.standalone or self.stale or self.busy:
+            return
+        try:
+            response = await self.request("POST", "harness/dashboard/client-key/reveal", timeout=5)
+            token = response.raise_for_status().json()["api_key"]
+            if not TOKEN.fullmatch(token):
+                raise ValueError
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            self.notice.update("  API key unavailable. Check .env and use the launcher's device key.")
+            return
+        if not self.stale:
+            self.notice.update("")
+            self.revealed_key = token
+            self.hide_timer = self.set_timer(REVEAL_SECONDS, self.hide_key)
+            self.paint()
 
     def action_move(self, step):
         if self.data and self.data["data"]:
@@ -217,6 +335,7 @@ class Dashboard(App):
         if action not in row["actions"]:
             self.notice.update("  Unavailable for this state or your permissions.")
             return
+        self.hide_key()
         self.busy = True
         self.run_worker(self.confirm_control(row, action))
 
