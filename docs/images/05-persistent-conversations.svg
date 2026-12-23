@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" font-family="DejaVu Sans,sans-serif">
+<title>One conversation, two terminals</title>
+<defs>
+<pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#284050"/></pattern>
+<marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 1L7 4L0 7Z" fill="#73e1c9"/></marker>
+</defs>
+<rect width="1200" height="675" fill="#0b1018"/>
+<rect width="1200" height="675" fill="url(#dots)"/>
+<text x="52" y="52" text-anchor="start" fill="#73e1c9" font-size="20" font-weight="700">HARNESS API     /     05</text>
+<text x="52" y="111" text-anchor="start" fill="white" font-size="43" font-weight="700">One conversation, two terminals</text>
+<rect x="61" y="174" width="246" height="100" rx="17" fill="#14212e" stroke="#73e1c9" stroke-width="2"/>
+<text x="184" y="218" text-anchor="middle" fill="#73e1c9" font-size="26" font-weight="700">First turn</text>
+<text x="184" y="253" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Save the ID</text>
+<path d="M184 274V331" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="338" y="174" width="246" height="100" rx="17" fill="#14212e" stroke="#73e1c9" stroke-width="2"/>
+<text x="461" y="218" text-anchor="middle" fill="#73e1c9" font-size="26" font-weight="700">Next turn</text>
+<text x="461" y="253" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Reuse the ID</text>
+<path d="M307 224h29" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<path d="M461 274V331" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="615" y="174" width="246" height="100" rx="17" fill="#14212e" stroke="#ffd082" stroke-width="2"/>
+<text x="738" y="218" text-anchor="middle" fill="#ffd082" font-size="26" font-weight="700">Idle expiry</text>
+<text x="738" y="253" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Worker stops</text>
+<path d="M584 224h29" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<path d="M738 274V331" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="892" y="174" width="246" height="100" rx="17" fill="#14212e" stroke="#90caff" stroke-width="2"/>
+<text x="1015" y="218" text-anchor="middle" fill="#90caff" font-size="26" font-weight="700">Later turn</text>
+<text x="1015" y="253" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Reuse the ID</text>
+<path d="M861 224h29" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<path d="M1015 274V331" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="61" y="334" width="523" height="80" rx="17" fill="#14212e" stroke="#73e1c9" stroke-width="2"/>
+<text x="322" y="384" text-anchor="middle" fill="#73e1c9" font-size="27" font-weight="700">Terminal A</text>
+<text x="738" y="383" text-anchor="middle" fill="#ffd082" font-size="25" font-weight="400">Stopped</text>
+<rect x="892" y="334" width="246" height="80" rx="17" fill="#14212e" stroke="#90caff" stroke-width="2"/>
+<text x="1015" y="384" text-anchor="middle" fill="#90caff" font-size="27" font-weight="700">Terminal B</text>
+<rect x="61" y="465" width="1077" height="84" rx="17" fill="#14212e" stroke="#c4acff" stroke-width="2"/>
+<text x="600" y="517" text-anchor="middle" fill="#c4acff" font-size="28" font-weight="700">Saved conversation history spans both sessions</text>
+<path d="M52 592H1148" fill="none" stroke="#304556" stroke-width="3" marker-end="none"/>
+<text x="600" y="641" text-anchor="middle" fill="#90caff" font-size="22" font-weight="400">The default idle window is 30 minutes. A request without a conversation ID starts fresh.</text>
+</svg>

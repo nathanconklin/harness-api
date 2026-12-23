@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" font-family="DejaVu Sans,sans-serif">
+<title>How a request reaches Codex</title>
+<defs>
+<pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#284050"/></pattern>
+<marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 1L7 4L0 7Z" fill="#73e1c9"/></marker>
+</defs>
+<rect width="1200" height="675" fill="#0b1018"/>
+<rect width="1200" height="675" fill="url(#dots)"/>
+<text x="52" y="52" text-anchor="start" fill="#73e1c9" font-size="20" font-weight="700">HARNESS API     /     03</text>
+<text x="52" y="111" text-anchor="start" fill="white" font-size="43" font-weight="700">How a request reaches Codex</text>
+<rect x="58" y="155" width="325" height="100" rx="17" fill="#14212e" stroke="#73e1c9" stroke-width="2"/>
+<text x="220" y="199" text-anchor="middle" fill="#73e1c9" font-size="26" font-weight="700">HTTPS client</text>
+<text x="220" y="234" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Bearer key</text>
+<rect x="438" y="155" width="325" height="100" rx="17" fill="#14212e" stroke="#73e1c9" stroke-width="2"/>
+<text x="600" y="199" text-anchor="middle" fill="#73e1c9" font-size="26" font-weight="700">FastAPI</text>
+<text x="600" y="234" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Authorize and route</text>
+<path d="M383 205h53" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="818" y="155" width="325" height="100" rx="17" fill="#14212e" stroke="#73e1c9" stroke-width="2"/>
+<text x="980" y="199" text-anchor="middle" fill="#73e1c9" font-size="26" font-weight="700">Supervisor</text>
+<text x="980" y="234" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Queue and manage runs</text>
+<path d="M763 205h53" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<path d="M980 255V303H220V345" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<path d="M600 303V345" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<path d="M980 303V345" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="51" y="345" width="338" height="100" rx="17" fill="#14212e" stroke="#90caff" stroke-width="2"/>
+<text x="220" y="389" text-anchor="middle" fill="#90caff" font-size="26" font-weight="700">SQLite</text>
+<text x="220" y="424" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">History and checkpoints</text>
+<rect x="431" y="345" width="338" height="100" rx="17" fill="#14212e" stroke="#ffd082" stroke-width="2"/>
+<text x="600" y="389" text-anchor="middle" fill="#ffd082" font-size="26" font-weight="700">Tool broker</text>
+<text x="600" y="424" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Check permissions</text>
+<rect x="811" y="345" width="338" height="100" rx="17" fill="#14212e" stroke="#c4acff" stroke-width="2"/>
+<text x="980" y="389" text-anchor="middle" fill="#c4acff" font-size="26" font-weight="700">Codex adapter</text>
+<text x="980" y="424" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Call isolated launcher</text>
+<path d="M600 445v33" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="431" y="480" width="338" height="100" rx="17" fill="#14212e" stroke="#ffd082" stroke-width="2"/>
+<text x="600" y="524" text-anchor="middle" fill="#ffd082" font-size="26" font-weight="700">Isolated worker</text>
+<text x="600" y="559" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">One workspace</text>
+<path d="M980 445v33" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<rect x="811" y="480" width="338" height="100" rx="17" fill="#14212e" stroke="#c4acff" stroke-width="2"/>
+<text x="980" y="524" text-anchor="middle" fill="#c4acff" font-size="26" font-weight="700">Codex CLI</text>
+<text x="980" y="559" text-anchor="middle" fill="#edf3f9" font-size="21" font-weight="400">Private controller</text>
+<path d="M52 592H1148" fill="none" stroke="#304556" stroke-width="3" marker-end="none"/>
+<text x="600" y="641" text-anchor="middle" fill="#90caff" font-size="22" font-weight="400">One supervisor owns each data root. Live sessions use the interactive Codex CLI on WSL 2.</text>
+</svg>

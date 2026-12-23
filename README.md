@@ -1,4 +1,8 @@
+[![A laptop sends image, Chat and planning requests through Harness API.](docs/images/11-request-overview.png)](docs/images/11-request-overview.png)
+
 # Harness API
+
+Harness API gives your applications a personal HTTPS gateway to persistent Codex CLI sessions on WSL 2.
 
 ## Start the app
 
@@ -27,13 +31,57 @@ Typing `test` starts real requests, including an extra image test if selected. R
 
 **Each new API session** sends one small real prompt to Codex. This uses provider capacity. The app waits up to 60 seconds for the exact reply, checks authenticated HTTPS access, and opens for requests when the terminal displays live data. Failure stops the launch. The test leaves no saved conversation.
 
+## Capabilities
+
+[![Applications connect through one HTTPS gateway to separate Codex workspaces.](docs/images/01-what-is-harness-api.png)](docs/images/01-what-is-harness-api.png)
+
+| Available features | Text, files and images |
+| --- | --- |
+| [![Conversations, file transfers, planning, verification and session controls depend on your permissions.](docs/images/02-capabilities.svg)](docs/images/02-capabilities.svg) | [![Clients can submit files and images for analysis or request a new PNG from a prompt.](docs/images/10-text-files-and-images.png)](docs/images/10-text-files-and-images.png) |
+
+| Connect a client | Send your first request |
+| --- | --- |
+| [![Python, Node.js and command-line clients connect over HTTPS. Browser apps use a trusted backend.](docs/images/09-application-integration.svg)](docs/images/09-application-integration.svg) | [![Start the launcher, authenticate, discover a model, send a Chat request and save the conversation ID.](docs/images/04-getting-started.svg)](docs/images/04-getting-started.svg) |
+
+Select an illustration to enlarge it, or browse the [visual guide](docs/images/README.md).
+
+## Three requests for a lighthouse guide
+
+An application can use Harness API to illustrate the cover, suggest a title and ask Codex CLI to write the guide.
+
+### Generate the cover
+
+With [image generation enabled](docs/api.md#images-and-the-existing-chatbot), send “A lighthouse at sunset” to `POST /v1/images/generations`. Decode `data[0].b64_json` to save the PNG.
+
+[![Harness API returns a PNG of a lighthouse overlooking the sea at sunset.](docs/images/12-image-generation.png)](docs/images/12-image-generation.png)
+
+### Stream a title suggestion
+
+Send “Name this lighthouse guide.” to `POST /v1/chat/completions` with `stream: true`. Display [public activity](docs/api.md#public-activity-and-final-answers) from `choices[0].delta.reasoning_content` separately from the final answer in `choices[0].delta.content`. The last activity update includes the answer, so combining the fields would repeat it.
+
+[![The Chat stream shows “Drafting a title…” in reasoning_content and “Lights Along the Coast” in content.](docs/images/13-chat-stream.png)](docs/images/13-chat-stream.png)
+
+### Create the guide with Codex CLI
+
+From a remote client with the required [device key permissions](docs/api.md#application-api-key), send `/plan Write a lighthouse guide.` for a read-only plan. [Review and approve the revision](docs/api.md#conversations-interaction-and-replay), then send `/goal` in the same conversation to create `guide.md`.
+
+[![A remote client sends /plan through Harness API to Codex CLI. After approval, /goal creates the Markdown guide Lights Along the Coast.](docs/images/14-remote-codex-cli.png)](docs/images/14-remote-codex-cli.png)
+
 ## How it works
+
+[![FastAPI routes authorized requests to a supervisor that manages SQLite records, isolated tools and Codex CLI sessions.](docs/images/03-system-architecture.svg)](docs/images/03-system-architecture.svg)
 
 A personal HTTPS gateway for persistent, local agent sessions. The FastAPI service owns conversations, files, approvals, replay and idle timers. One supervisor owns each SQLite data root. Portable protocol adapters communicate with a separate isolation launcher.
 
 **The only live integration is the interactive Codex CLI on WSL 2.** A compatible conversation keeps one terminal until you stop it or its idle timer expires. Text and image routes require separate qualification. Codex App Server, Claude Code, Antigravity and other native execution profiles are deferred. The [verification report](docs/verification.md) lists remaining live checks. The fixture can serve test requests and drive both dashboards without a provider login.
 
+| Persistent conversations | Access and isolation |
+| --- | --- |
+| [![Reuse a conversation ID to continue with saved history after a terminal stops.](docs/images/05-persistent-conversations.svg)](docs/images/05-persistent-conversations.svg) | [![The gateway and tool broker check access before an isolated worker runs commands.](docs/images/07-security-and-isolation.svg)](docs/images/07-security-and-isolation.svg) |
+
 ## Working with a project
+
+[![Upload a project, review and approve a plan, then run the goal. Inspect paused work if independent checks cannot finish.](docs/images/06-project-to-goal.svg)](docs/images/06-project-to-goal.svg)
 
 Use the [client commands](docs/api.md#connection-profiles-and-bookmarks) from Windows, Linux or macOS. Upload a project and use `/plan` to inspect it read-only. Review the proposed tasks, success criteria and exact commands before approving the plan. A live `/goal` runs the checks independently in an isolated read-only workspace. Failed or unavailable verification leaves work paused when the supervisor cannot continue.
 
@@ -76,6 +124,10 @@ harness-client create
 ```
 
 ### Monitor harnesses
+
+[![Browser and terminal dashboards show working, idle, waiting and paused sessions alongside 30 minutes of activity. The illustration uses sample data.](docs/images/08-dashboard-management.png)](docs/images/08-dashboard-management.png)
+
+*Dashboard concept with sample sessions.*
 
 With `.\start.ps1` or `./start.sh`, open [the local dashboard](https://localhost:9443/dashboard) after the terminal appears. The browser must trust the HTTPS certificate. **Local · Connected** gives you the launcher's dashboard permissions without entering a code. The launcher leaves your browser closed.
 

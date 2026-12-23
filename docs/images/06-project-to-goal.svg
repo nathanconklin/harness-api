@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" font-family="DejaVu Sans,sans-serif">
+<title>From project upload to verified work</title>
+<defs>
+<pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#284050"/></pattern>
+<marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 1L7 4L0 7Z" fill="#73e1c9"/></marker>
+</defs>
+<rect width="1200" height="675" fill="#0b1018"/>
+<rect width="1200" height="675" fill="url(#dots)"/>
+<text x="52" y="52" text-anchor="start" fill="#73e1c9" font-size="20" font-weight="700">HARNESS API     /     06</text>
+<text x="52" y="111" text-anchor="start" fill="white" font-size="43" font-weight="700">From project upload to verified work</text>
+<circle cx="85" cy="185" r="25" stroke="#73e1c9" stroke-width="2" fill="#14212e"/>
+<text x="85" y="193" text-anchor="middle" fill="#73e1c9" font-size="23" font-weight="700">1</text>
+<text x="141" y="193" text-anchor="start" fill="#73e1c9" font-size="24" font-weight="700">Prepare</text>
+<text x="403" y="193" text-anchor="start" fill="#edf3f9" font-size="20" font-weight="400">Upload the project ZIP and attach it to a conversation with extraction.</text>
+<path d="M85 211v32" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<circle cx="85" cy="271" r="25" stroke="#90caff" stroke-width="2" fill="#14212e"/>
+<text x="85" y="279" text-anchor="middle" fill="#90caff" font-size="23" font-weight="700">2</text>
+<text x="141" y="279" text-anchor="start" fill="#90caff" font-size="24" font-weight="700">Plan</text>
+<text x="403" y="279" text-anchor="start" fill="#edf3f9" font-size="20" font-weight="400">Use /plan for a read-only review of the proposed change.</text>
+<path d="M85 297v32" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<circle cx="85" cy="357" r="25" stroke="#c4acff" stroke-width="2" fill="#14212e"/>
+<text x="85" y="365" text-anchor="middle" fill="#c4acff" font-size="23" font-weight="700">3</text>
+<text x="141" y="365" text-anchor="start" fill="#c4acff" font-size="24" font-weight="700">Approve</text>
+<text x="403" y="365" text-anchor="start" fill="#edf3f9" font-size="20" font-weight="400">Review tasks, criteria and commands. Approve that plan revision.</text>
+<path d="M85 383v32" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<circle cx="85" cy="443" r="25" stroke="#ffd082" stroke-width="2" fill="#14212e"/>
+<text x="85" y="451" text-anchor="middle" fill="#ffd082" font-size="23" font-weight="700">4</text>
+<text x="141" y="451" text-anchor="start" fill="#ffd082" font-size="24" font-weight="700">Execute</text>
+<text x="403" y="451" text-anchor="start" fill="#edf3f9" font-size="20" font-weight="400">Run /goal against the approved plan. Answer any questions.</text>
+<path d="M85 469v32" fill="none" stroke="#73e1c9" stroke-width="3" marker-end="url(#arrow)"/>
+<circle cx="85" cy="529" r="25" stroke="#73e1c9" stroke-width="2" fill="#14212e"/>
+<text x="85" y="537" text-anchor="middle" fill="#73e1c9" font-size="23" font-weight="700">5</text>
+<text x="141" y="537" text-anchor="start" fill="#73e1c9" font-size="24" font-weight="700">Verify</text>
+<text x="403" y="537" text-anchor="start" fill="#edf3f9" font-size="20" font-weight="400">The supervisor runs independent checks in a read-only workspace.</text>
+<path d="M52 592H1148" fill="none" stroke="#304556" stroke-width="3" marker-end="none"/>
+<text x="600" y="641" text-anchor="middle" fill="#90caff" font-size="22" font-weight="400">Passed checks → download results. Missing checks or exhausted retries → inspect paused work.</text>
+</svg>
