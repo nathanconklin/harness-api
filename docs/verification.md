@@ -19,7 +19,7 @@ This is an evaluation build. No live provider or operating-system isolation clai
 | Official JavaScript SDK | OpenAI JavaScript 7.79.0 passed over an in-process ASGI bridge with Node 22. The fixture image retry produced one byte-identical PNG artifact |
 | Linux isolation | The WSL 2 sandbox probe passed in a transient systemd user unit with delegated CPU, memory and PID controllers. It verified case-sensitive file lookup, read-only operation, hidden sibling data, blocked Windows interop, hidden Docker socket and loopback-only networking. |
 | Live images | Input passed. The separate generation probe reported `image_count` because it could not identify exactly one new PNG for the active thread. Generation remains excluded from live discovery. |
-| Native Windows, Linux and macOS | Workflow defined, runner results pending. Windows and macOS live isolation launchers remain outstanding |
+| Native Windows, Linux and macOS | Native test results remain unverified. Windows and macOS still need live isolation launchers. |
 | Local browser enrollment | Passed in-memory checks for operator approval, competing and declined requests, signed status reads, origin and peer restrictions, expiry, replay, restart, scope changes and revocation. Node Web Crypto and emulated IndexedDB exercised the dashboard JavaScript against the API |
 | Dashboard | Textual exercised at 120 × 32 with eight rows. JavaScript exercised in a Node DOM with the in-process API for pairing, counts, paging, activity bands, stop confirmation and logout. Real browser rendering at 1366 × 768 and private VPN access still require verification |
 | External ingress | Both listeners started and stopped under the same simulated launcher. A real in-memory TLS handshake rejected a revoked certificate. Tests rejected unbound keys, forwarded identity, dashboard requests and pairing on the public listener. Public ingress and VPN routing remain untested |
@@ -55,9 +55,9 @@ npm --prefix examples/javascript install --ignore-scripts
 python scripts/sdk-smoke.py
 ```
 
-On Windows use `./scripts/test.ps1 --junitxml=contracts.xml`. The TLS smoke script creates disposable local test material, runs a loopback fixture server, exercises both SDKs and cleans up. It needs socket access and Node 22+. The [native CI matrix](../.github/workflows/contracts.yml) records contract results separately for Windows, macOS and Linux. The [WSL acceptance script](../scripts/wsl-acceptance.ps1) uses a selected WSL 2 installation with dev dependencies and then runs Linux isolation probes.
+On Windows, run `./scripts/test.ps1 --junitxml=harness-offline.xml` in PowerShell. The TLS smoke script creates disposable local test material, runs a loopback fixture server, exercises both SDKs and cleans up. It needs socket access and Node 22+. The [WSL acceptance script](../scripts/wsl-acceptance.ps1) uses a selected WSL 2 installation with dev dependencies and then runs Linux isolation probes.
 
-To exercise the single-screen browser layout on a socket-capable host, install `playwright`, run `python -m playwright install chromium`, then run `python scripts/sdk-smoke.py --dashboard`. The Linux CI job includes this check. It opens a disposable HTTPS fixture at 1366 × 768, verifies no page overflow, pages through nine sessions, starts and stops a worker, then signs out. On Linux it also checks console enrollment, read-only access after reloading the bookmark and a separate untrusted browser profile. For Windows-to-WSL verification, start the service and run `.\scripts\wsl-acceptance.ps1 -Dashboard` in a second PowerShell terminal. Verify that the local bookmark reopens after a restart and a private VPN browser still prompts for pairing.
+To exercise the single-screen browser layout on a socket-capable host, install `playwright`, run `python -m playwright install chromium`, then run `python scripts/sdk-smoke.py --dashboard`. The script opens a disposable HTTPS fixture at 1366 × 768, verifies no page overflow, pages through nine sessions, starts and stops a worker, then signs out. On Linux it also checks console enrollment, read-only access after reloading the bookmark and a separate untrusted browser profile. For Windows-to-WSL verification, start the service and run `.\scripts\wsl-acceptance.ps1 -Dashboard` in a second PowerShell terminal. Verify that the local bookmark reopens after a restart and a private VPN browser still prompts for pairing.
 
 ## Windows launcher acceptance
 
@@ -65,7 +65,9 @@ On the qualified Windows host with the default WSL storage layout, trust the loc
 
 For a two-terminal check, start `./start.sh` in WSL. Once ready, run `.\start.ps1` in PowerShell using the same distribution, user and installation. Verify that the second dashboard shows **Attached**, with no second live test or port conflict. Press Q there and check the browser dashboard remains reachable. Reattach, quit the first terminal and verify both views exit and the listener closes. Repeat with PowerShell starting first.
 
-Repeat with the window close button. Check that unrelated Codex terminals remain open, the temporary launch unit exits, an owned relay socket disappears and a fresh `.\start.ps1` succeeds. Check that terminals using the same device key display the same code and that pairing from a private VPN device refreshes it on every view. Verify automatic rotation after five minutes. Check signed read-only enrollment separately with `harness-admin serve`. The offline Windows workflow checks launcher argument handling separately without calling WSL.
+Repeat with the window close button. Check that unrelated Codex terminals remain open, the temporary launch unit exits, an owned relay socket disappears and a fresh `.\start.ps1` succeeds. Check that terminals using the same device key display the same code and that pairing from a private VPN device refreshes it on every view. Verify automatic rotation after five minutes. Check signed read-only enrollment separately with `harness-admin serve`.
+
+To check launcher argument handling without calling WSL, run `.\tests\launcher.ps1` in Windows PowerShell.
 
 ## Live smoke test
 
