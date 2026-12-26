@@ -59,6 +59,9 @@ limits:
   concurrent: 2
   sessions: 4
   queue: 20
+  steering_pending: 16
+  steering_bytes: 32768
+  steering_ack: 15
   max_steps: 100
   max_tool_calls: 200
   max_request: 4194304
@@ -82,7 +85,7 @@ key_policies:
   # Remove dashboard:host to disable same-user standalone Codex observation.
   personal:
     scopes: [dashboard:read, dashboard:host, models:read, conversations:read, conversations:write, conversations:delete, conversations:export,
-      conversations:import, files:read, files:write, runs:execute, runs:control, interactions:answer,
+      conversations:import, files:read, files:write, runs:execute, runs:steer, runs:control, interactions:answer,
       permissions:decide, plans:approve, settings:override_model, settings:override_effort, sessions:control]
     allowed_routes: [harness-api-codex, harness-api-codex-image]
     max_concurrent_runs: 2
@@ -99,6 +102,7 @@ key_policies:
       codex: [low, medium, provider_default]
 harnesses:
   codex:
+    text_transport: codex-app-server
     enabled: true
     # All eligible registered tools, including future additions, are authorized
     # by default. Example exclusions: [harness_fetch, harness_read_reference].

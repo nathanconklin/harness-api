@@ -3,7 +3,7 @@
 
 The supervisor supplies a trusted executable and settings. All project access
 goes through the separate command broker. This file is also the in-sandbox
-PTY supervisor, managed hook and MCP stdio entry point.
+terminal and App Server supervisor, managed hook and MCP stdio entry point.
 """
 
 import asyncio
@@ -82,6 +82,7 @@ def mcp():
                 dict(
                     event="tool",
                     session_id=meta.get("sessionId") if isinstance(meta, dict) else None,
+                    thread_id=meta.get("threadId") if isinstance(meta, dict) else None,
                     name=params["name"],
                     arguments=params.get("arguments", {}),
                 )
@@ -344,13 +345,177 @@ def check_tools(config, settings):
     return frozenset(names)
 
 
+class AppSubmission(Submission):
+    """Authorize each steer at UserPromptSubmit, never as a new prompt."""
+
+    def __init__(self):
+        super().__init__()
+        self.thread = None
+        self.steers = {}
+        self.thread_request = None
+
+    def prepare_rpc(self, packet):
+        method = packet["method"]
+        params = packet.get("params", {})
+        if method in ("thread/start", "thread/resume"):
+            if (
+                self.thread_request
+                or self.thread
+                or params.get("sandbox") != "read-only"
+                or params.get("approvalPolicy") != "never"
+            ):
+                raise ValueError("Invalid thread configuration")
+            self.thread_request = packet["id"]
+        elif method in ("turn/start", "turn/steer"):
+            items = params["input"]
+            if (
+                not self.thread
+                or params["threadId"] != self.thread
+                or len(items) != 1
+                or items[0]["type"] != "text"
+            ):
+                raise ValueError("Unexpected turn input")
+            text = items[0]["text"]
+            if method == "turn/start":
+                self.prepare(text)
+            else:
+                if not self.turn or params.get("expectedTurnId") != self.turn:
+                    return False
+                self.steers[packet["id"]] = (
+                    params["clientUserMessageId"],
+                    hashlib.sha256(text.encode()).hexdigest(),
+                )
+        elif method not in ("initialize", "initialized", "account/read"):
+            raise ValueError("Unsupported operation")
+        return True
+
+    def observe(self, packet):
+        if "method" not in packet:
+            if "error" in packet:
+                self.steers.pop(packet["id"], None)
+                if packet["id"] == self.thread_request and not self.session:
+                    self.thread_request = None
+            elif packet["id"] == self.thread_request:
+                thread = packet["result"]["thread"]
+                self.thread = thread["id"]
+                self.resume = thread["sessionId"]
+                if self.session and self.session != self.resume:
+                    raise ValueError("Thread mismatch")
+        elif packet["method"] == "turn/completed":
+            p = packet["params"]
+            if p["threadId"] == self.thread and p["turn"]["id"] == self.turn:
+                self.turn = None
+                self.steers.clear()
+
+    def handle_hook(self, req):
+        if req["event"] == "UserPromptSubmit" and self.turn and self.steers:
+            key = next(iter(self.steers))
+            sid, digest = self.steers[key]
+            if (
+                req.get("turn_id") == self.turn
+                and req.get("session_id") == self.session
+                and req.get("digest") == digest
+            ):
+                self.steers.pop(key)
+                emit(event="steer_hook", id=sid, turn_id=self.turn, session_id=self.session, digest=digest)
+                return {}
+        if (
+            req["event"] == "Stop"
+            and self.turn
+            and req.get("session_id") == self.session
+            and req.get("turn_id") == self.turn
+        ):
+            # A late steer may reopen sampling. Only turn/completed closes this gate.
+            emit(**req)
+            return {}
+        return super().handle_hook(req)
+
+    def dispatch_tool(self, req, turn):
+        if not self.thread or req.get("thread_id") != self.thread:
+            return None
+        return super().dispatch_tool(req, turn)
+
+
+async def app_stdio(argv, reader, submission, pending):
+    child = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        limit=LIMIT,
+    )
+
+    async def send(packet):
+        child.stdin.write(json.dumps(packet).encode() + b"\n")
+        await child.stdin.drain()
+
+    async def inbound():
+        while line := await child.stdout.readline():
+            packet = json.loads(line)
+            if "method" in packet and "id" in packet:
+                # Only managed MCP requests can reach a broker or an approval path.
+                await send({"id": packet["id"], "error": {"code": -32601, "message": "Denied"}})
+                continue
+            if "method" in packet:
+                method = packet["method"]
+                if method in ("item/started", "item/completed"):
+                    if packet["params"]["item"]["type"] != "userMessage":
+                        continue
+                elif method not in ("turn/started", "turn/completed"):
+                    continue
+            submission.observe(packet)
+            emit(event="rpc", packet=packet)
+
+    async def outbound():
+        while line := await reader.readline():
+            cmd = json.loads(line)
+            if cmd["op"] == "close":
+                return
+            if cmd["op"] == "result":
+                pending[cmd["id"]].set_result(cmd.get("content", cmd.get("text")))
+            elif cmd["op"] == "rpc":
+                packet = cmd["packet"]
+                if submission.prepare_rpc(packet):
+                    await send(packet)
+                else:
+                    emit(
+                        event="rpc",
+                        packet={
+                            "id": packet["id"],
+                            "error": {"code": -32600, "message": "no active turn to steer"},
+                        },
+                    )
+            else:
+                raise ValueError("Unexpected controller command")
+
+    tasks = [asyncio.create_task(inbound()), asyncio.create_task(outbound())]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for t in done:
+            t.result()
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        child.stdin.close()
+        if child.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                child.terminate()
+        await child.wait()
+
+
 async def supervise(profile, access, argv, settings):
     emit(sandbox_ready=True, profile=profile, access=access)
     config = json.loads(sys.stdin.buffer.readline(LIMIT))
     allowed = check_tools(config, settings)
     loop = asyncio.get_running_loop()
     pending = {}
-    submission = Submission(argv[-1] if len(argv) >= 2 and argv[-2] == "resume" else None)
+    app = argv[1:] == ["app-server", "--listen", "stdio://"]
+    submission = (
+        AppSubmission()
+        if app
+        else Submission(argv[-1] if len(argv) >= 2 and argv[-2] == "resume" else None)
+    )
     lock = asyncio.Lock()
 
     async def handle(reader, writer):
@@ -392,6 +557,9 @@ async def supervise(profile, access, argv, settings):
     ):
         reader = asyncio.StreamReader(limit=LIMIT)
         await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+        if app:
+            emit(event="configured")
+            return await app_stdio(argv, reader, submission, pending)
         term = Terminal(argv)
 
         def screen():
@@ -454,14 +622,18 @@ def requirements():
 
 
 def launch(policy, binary, args):
+    app = args == ["app-server", "--listen", "stdio://"] and policy["mode"] in ("normal", "plan", "goal")
     profile = Path(policy["credential_ref"])
     login = profile / "auth.json"
     proxy_path = profile / "provider.sock"
     if (
         policy["profile"] != "wsl2"
         or policy["provider"] != "codex"
-        or args[:6]
-        != ["--no-daemon", "--no-alt-screen", "--sandbox", "read-only", "--ask-for-approval", "never"]
+        or (
+            not app
+            and args[:6]
+            != ["--no-daemon", "--no-alt-screen", "--sandbox", "read-only", "--ask-for-approval", "never"]
+        )
         or not profile.is_absolute()
         or profile.is_symlink()
         or profile.stat().st_uid != os.getuid()
@@ -504,6 +676,8 @@ hooks = true
 """
     image = policy["mode"] == "image"
     cfg += "image_generation = true\n" if image else "image_generation = false\n"
+    if app and policy["mcp_tools"]:
+        cfg += '\n[features.code_mode]\ndirect_only_tool_namespaces = ["mcp__harness"]\n'
     cfg += mcp_config(policy["mcp_tools"], image)
     cmd = [
         "/usr/bin/bwrap",

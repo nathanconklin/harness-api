@@ -133,6 +133,14 @@ With either launcher, the [localhost dashboard](https://localhost:9443/dashboard
 
 Existing installation policies must explicitly grant `dashboard:read` and `conversations:read`. Add `dashboard:host` only for operators permitted to observe other Codex terminals under the WSL service account. Review command access separately. A server restart clears paired sessions. Local enrollment persists in the existing database. Review trusted browsers with `harness-admin browser list` after a restore and revoke any obsolete entries.
 
+## Enable native text steering
+
+Stop existing sessions and back up the private installation before upgrading. The SQLite schema advances to version 3 on open. Older service binaries require a pre-upgrade backup. To keep using the current service with terminal text transport, set `harnesses.codex.text_transport` to `codex-cli` and requalify. Images continue to use the terminal.
+
+For [steering](steering.md), select `codex-app-server` or use the guided default. Run `./start.sh --qualify` in WSL 2 or `.\start.ps1 -Qualify` in Windows PowerShell. Review the binary and launcher pins and live capacity usage before authorizing tests. The selected model and effort combinations must each demonstrate a matching native turn, delivery and a changed response. Review the evidence before saving. An old qualification cannot enable this transport. A failed check leaves it unavailable.
+
+Existing custom device policies must explicitly include `runs:steer` alongside execution and conversation scopes. The new personal policy template includes it. The shared application key can steer only its own runs. Use [the live client check](verification.md) to test a deployed route.
+
 ## Application key
 
 The private launcher manages one application key per installation in `<project_root>/.env`. Check `project_root` in the installation's `harness.yaml` if you move the checkout. On first setup a missing or empty `HARNESS_API_KEY` causes the launcher to generate and register a random key. An existing registration is reused on restart. The database stores a verifier. Each reveal checks the file against the active registration.

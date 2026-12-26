@@ -1058,7 +1058,12 @@ def test_guided_evidence_needs_review(live, tmp_path, monkeypatch, selection):
             raise Fault(502, "image_failed", "Image test failed.")
         if args.image:
             return {"turns": 1, "image_bytes": 1024}
-        return {"native_resume": True}
+        return {
+            "native_resume": True,
+            "steering": "passed",
+            "transport": "codex-app-server",
+            "requested": {"underlying_model": args.model, "reasoning_effort": args.effort},
+        }
 
     probes = AsyncMock(side_effect=probe)
     monkeypatch.setattr(qualification, "probe", probes)
@@ -1094,6 +1099,13 @@ def test_guided_evidence_needs_review(live, tmp_path, monkeypatch, selection):
             assert report["evidence"]["image"] == "image_failed"
         assert report["live_verified"] and "image_input" not in report["features"]
         assert "client_tools" in report["features"] and not report["internet_permitted"]
+        assert report["transport"] == "codex-app-server" and registry.steering(CODEX).native
+        saved = cfg.isolation.qualification.read_bytes()
+        incomplete = json.loads(saved)
+        incomplete[CODEX]["evidence"]["text"][0].pop("steering")
+        cfg.isolation.qualification.write_text(json.dumps(incomplete))
+        assert not Registry(cfg).available(CODEX)
+        cfg.isolation.qualification.write_bytes(saved)
         cfg.isolation.memory_mib += 1
         assert not Registry(cfg).available(CODEX)
     else:

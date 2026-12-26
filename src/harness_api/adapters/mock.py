@@ -6,6 +6,7 @@ import base64
 from ..common import Fault, uid
 from ..config import CODEX_DEFAULT_EFFORT, ROUTES, Harness, Model
 from ..services.files import fixture_png
+from .steering import ActiveTurn, SteeringCapabilities, SteeringResult
 
 
 def configure(cfg):
@@ -37,6 +38,24 @@ class Mock:
         self.native_id = uid("mock")
         self.healthy = True
 
+    observer = None
+    active = None
+
+    @staticmethod
+    def steering_capabilities():
+        return SteeringCapabilities(native=False, acknowledgment="fixture", delivery_evidence="fixture")
+
+    def active_turn(self):
+        return self.active
+
+    async def steer(self, instruction, expected_turn):
+        if expected_turn != self.active:
+            return SteeringResult("rejected", "turn_mismatch")
+        self.registry.interventions.append((self.active, instruction))
+        self.observer.evidence(self.active, instruction.id, "acknowledged")
+        self.observer.evidence(self.active, instruction.id, "delivered")
+        return SteeringResult("delivered")
+
     async def start(self, c, r):
         self.registry.starts += 1
         previous = c.get("native", {})
@@ -50,6 +69,19 @@ class Mock:
         self.registry.stops += 1
 
     async def turn(self, c, r):
+        observer = self.observer
+        if observer:
+            self.active = ActiveTurn(self.native_id, uid("native"))
+            observer.opened(self.active)
+        try:
+            async for event in self.exchange(c, r):
+                yield event
+        finally:
+            if observer and self.observer is observer:
+                observer.closed("turn_ended")
+                self.active = None
+
+    async def exchange(self, c, r):
         self.registry.commands.append((r["id"], r["effective"].copy(), r["dispatch_id"]))
         text = r["prompt"]
         if r["mode"] != "image" and not (

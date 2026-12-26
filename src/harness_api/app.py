@@ -95,6 +95,7 @@ class Gate:
             for name in (
                 "idempotency-key",
                 "x-harness-conversation-id",
+                "x-harness-turn-id",
                 "x-harness-underlying-model",
                 "if-match",
             ):
@@ -141,6 +142,16 @@ async def maintenance(runs, monitor):
             monitor.observe()
             next_scan = db.clock.mono() + 2
         for cid, lease in list(runs.sessions.live.items()):
+            if cid in runs.revisions.live:
+                try:
+                    runs.auth.current(runs.revisions.live[cid][0]["kid"])
+                    require(
+                        lease.driver.healthy and not getattr(lease.driver, "completed", None),
+                        503,
+                        "revision_expired",
+                    )
+                except Fault:
+                    runs.revisions.lost(cid)
             if lease.state == "idle" and not lease.driver.healthy:
                 async with runs.sessions.locks[cid]:
                     if runs.sessions.live.get(cid) is lease and lease.state == "idle":

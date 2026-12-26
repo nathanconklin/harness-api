@@ -14,8 +14,8 @@ from types import SimpleNamespace
 
 import yaml
 
-from .adapters import Registry, hash_file, qualification_identity
-from .adapters.cli import CodexCLI, codex_deadline
+from .adapters import Registry, driver_type, hash_file, qualification_identity
+from .adapters.cli import codex_deadline
 from .adapters.diagnostics import verification
 from .adapters.probe import probe
 from .adapters.tools import effective_features
@@ -125,7 +125,7 @@ async def interaction_test(cfg, root, feature):
         cfg.isolation.approved_read_mounts = {"probe": reference}
         run["prompt"] = "Use harness_read_reference with name probe. Return the exact content only."
         expected = "permission"
-    driver = CodexCLI(cfg, CODEX, workspace, features)
+    driver = driver_type(cfg, CODEX)(cfg, CODEX, workspace, features)
     try:
         async with codex_deadline(driver, cfg.limits.startup + 90):
             await driver.start(conv, run)
@@ -196,6 +196,7 @@ def qualify_image(path, ask):
     # An image check cannot grant Internet access or change approved text capabilities.
     image_report = dict(
         text,
+        transport="codex-cli",
         features=["image"],
         live_verified=False,
         internet_permitted=False,
@@ -292,6 +293,9 @@ async def collect(cfg, root, image):
         environment=qualification_identity(cfg),
     )
     reports = {CODEX: dict(base, features=["isolated_commands"])}
+    if h.text_transport == "codex-app-server":
+        reports[CODEX]["transport"] = h.text_transport
+        reports[CODEX]["features"].append("steering")
     provisional = root / "pending.json"
     cfg.isolation.qualification = provisional
     results = {"isolation": "passed", "text": []}
@@ -389,7 +393,7 @@ async def vision_test(cfg, root):
 
     run["image_hashes"] = {"probe.png": digest((workspace / "probe.png").read_bytes())}
     conv = {"history": [], "plans": []}
-    driver = CodexCLI(cfg, CODEX, workspace, ["image_input"])
+    driver = driver_type(cfg, CODEX)(cfg, CODEX, workspace, ["image_input"])
     try:
         async with codex_deadline(driver, cfg.limits.startup + 90):
             await driver.start(conv, run)
@@ -536,6 +540,11 @@ def guided(base, data, ask):
     if image and "provider_default" not in efforts:
         efforts.append("provider_default")
         print(f"Image generation also requires testing {model} with provider_default effort.")
+    print(
+        "Text transport:",
+        h.get("text_transport") or "codex-app-server",
+        "(including steering for App Server)",
+    )
     print("These tests send multiple live requests per model, plus interaction and vision checks.")
     if image:
         print(
@@ -549,6 +558,7 @@ def guided(base, data, ask):
         hash_file(launcher) == hash_file(source), 400, "launcher_changed", "Reinstall the trusted launcher."
     )
     h.update(
+        text_transport=h.get("text_transport") or "codex-app-server",
         executable={"wsl2": str(binary)},
         qualified_version=match[1],
         credential_ref=str(credential),

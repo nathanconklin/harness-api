@@ -1,3 +1,6 @@
+from dataclasses import asdict
+
+from .adapters.steering import SCOPES
 from .adapters.tools import managed_tools
 from .common import Fault, fields, require
 from .config import CODEX, CODEX_DEFAULT_IMAGE, IMAGE, ROUTES
@@ -62,6 +65,17 @@ class Router:
             h = self.cfg.harnesses[ROUTES[route]]
             image = route == IMAGE
             features = self.registry.features(route)
+            caps = self.registry.steering(route)
+            allowed = SCOPES <= who.policy.scopes
+            steering = dict(supported=bool(caps), authorized=bool(caps and allowed), native=False, modes=[])
+            if caps:
+                steering.update(asdict(caps))
+                steering.update(
+                    modes=[m for m in caps.modes if m != "goal" or who.policy.max_goal_seconds],
+                    requires_turn_id=True,
+                    requires_idempotency_key=True,
+                    max_message_bytes=self.cfg.limits.steering_bytes,
+                )
             tools_by_mode = {}
             if route == CODEX and not self.registry.simulation and "runs:execute" in who.policy.scopes:
                 for mode in ("normal", "plan", "goal"):
@@ -102,6 +116,7 @@ class Router:
                         for k, v in self.choices(who, route).items()
                     ],
                     features=features,
+                    steering=steering,
                     managed_tools=tools_by_mode,
                     input_modalities=["text", "image"]
                     if "image_input" in features and {"files:read", "files:write"} <= who.policy.scopes

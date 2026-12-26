@@ -1,5 +1,6 @@
 """Opt-in, out-of-band CLI qualification. No listener or production database."""
 
+import asyncio
 import contextlib
 import secrets
 import tempfile
@@ -8,9 +9,10 @@ from pathlib import Path
 from ..common import require
 from ..config import CODEX, IMAGE
 from ..services.files import validate_image
-from . import Registry
+from . import Registry, driver_type
 from .cli import CodexCLI, codex_deadline
 from .diagnostics import TOOL_REJECTIONS, verification
+from .steering import SteeringInstruction, SteeringObserver
 
 # A provider can report a blocker, but only actual correlated tool events
 # and the withheld marker can qualify a route. Never persist arbitrary output.
@@ -77,6 +79,7 @@ async def probe(cfg, args):
     report = Registry(cfg).validate(route, "codex", probe=True)
     h = cfg.harnesses["codex"]
     features = report["features"]
+    factory = driver_type(cfg, route) if report["transport"] == "codex-app-server" else CodexCLI
     model = args.model or (h.image_orchestrator if args.image else h.default_model)
     require(
         model in h.models and (not args.image or (model == h.image_orchestrator and not args.effort)),
@@ -155,7 +158,7 @@ async def probe(cfg, args):
     with tempfile.TemporaryDirectory(dir=cfg.runtime_root) as root, contextlib.ExitStack() as stack:
         workspace = Path(root) / "workspace"
         workspace.mkdir(mode=0o700)
-        driver = CodexCLI(cfg, route, workspace, features)
+        driver = factory(cfg, route, workspace, features)
         driver.progress = getattr(args, "progress", False)
         driver.trace = getattr(args, "trace", None)
         if args.image and getattr(args, "private", None):
@@ -182,6 +185,13 @@ async def probe(cfg, args):
             await turn(driver, prompt)
             recall = "Without using tools, return only the exact marker you just memorized."
             await turn(driver, recall)
+            if "steering" in features:
+                await steering_probe(driver, conversation, run, cfg)
+                evidence["steering"] = "passed"
+                evidence["turns"] += 1
+                recall = (
+                    "Without tools, return the first marker memorized during probe-start, before steering."
+                )
             conversation["native"] = {"id": driver.native_id}
         finally:
             await driver.close()
@@ -189,7 +199,7 @@ async def probe(cfg, args):
                 driver.trace.observe_image_rollout(driver.home, driver.native_id, cfg.limits.max_image * 2)
                 evidence["collection"] = driver.trace.image
         if "resume" in features:
-            driver = CodexCLI(cfg, route, workspace, features)
+            driver = factory(cfg, route, workspace, features)
             driver.progress = getattr(args, "progress", False)
             driver.trace = getattr(args, "trace", None)
             try:
@@ -212,3 +222,43 @@ async def probe(cfg, args):
             finally:
                 await driver.close()
     return evidence
+
+
+async def steering_probe(driver, conversation, run, cfg):
+    """Withhold the random value until the native turn is running a managed call."""
+    opened, closed, observations = [], [], []
+    driver.observer = SteeringObserver(
+        opened.append, closed.append, lambda target, sid, state: observations.append((target, sid, state))
+    )
+    run["prompt"] = (
+        "Use harness_progress with message 'steering-ready'. Then return exactly ORIGINAL "
+        "unless I give a different instruction during this turn."
+    )
+    marker = None
+    answer = []
+    async with asyncio.timeout(cfg.limits.normal):
+        async for event in driver.turn(conversation, run):
+            if event["type"] == "activity" and "steering-ready" in event["text"] and not marker:
+                require(len(opened) == 1 and not closed, 502, "steering_unavailable")
+                marker = "STEER_" + secrets.token_hex(12)
+                message = SteeringInstruction(
+                    "steer_" + secrets.token_hex(16), "Instead return exactly " + marker
+                )
+                async with asyncio.timeout(cfg.limits.steering_ack):
+                    result = await driver.steer(message, opened[0])
+                require(result.status == "acknowledged", 502, "steering_unconfirmed")
+            elif event["type"] == "text":
+                answer.append(event["text"])
+            else:
+                require(event["type"] in ("activity", "tool"), 502, "unexpected_event")
+    require(
+        marker
+        and "".join(answer).strip() == marker
+        and len(opened) == 1
+        and closed == ["turn_ended"]
+        and all((opened[0], message.id, state) in observations for state in ("acknowledged", "delivered")),
+        502,
+        "steering_unconfirmed",
+        "Same-turn steering could not be verified.",
+    )
+    driver.observer = None

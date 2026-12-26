@@ -13,6 +13,15 @@ def text_input(c, r, fresh):
     parts = []
     if fresh:
         history = c["history"][:-1] if r.get("attempt") == 1 else c["history"]
+        if c.get("interventions"):
+            anchored = {}
+            for record in c["interventions"]:
+                anchored.setdefault(record["anchor"], []).append(
+                    dict(
+                        role="user", source="previous_steering", id=record["id"], content=record["message"]
+                    )
+                )
+            history = [item for m in history for item in (m, *anchored.get(m["id"], ()))]
         snapshot = encode(
             {
                 "history": history,

@@ -410,6 +410,14 @@ class CodexCLI:
         await self.channel.send(dict(op="result", id=ident, text=encode(value)))
         self.confirmed("tool result sent")
 
+    scope_pending = False
+
+    def open_window(self):
+        pass
+
+    def finish_window(self, reason):
+        pass
+
     async def exchange(self, c, r):
         image = r["mode"] == "image"
         if self.pending:
@@ -424,6 +432,7 @@ class CodexCLI:
             else:
                 value = r["answer" if kind == "question" else "tool_result"]
             await self.result(ident, value)
+            self.open_window()
         else:
             if image:
                 thread = self.native_id or self.resume_id
@@ -449,6 +458,12 @@ class CodexCLI:
                     "Call the tools in the mcp__harness namespace directly. Use harness_progress for "
                     "brief public updates. Use only the supplied harness tools for project access.\n"
                     + prompt
+                )
+            if "harness_goal_scope" in self.allowed:
+                prompt += (
+                    "\nAfter each additional human instruction call harness_goal_scope before any further "
+                    "project operation. Changes to the approved objective, tasks, criteria or checks require "
+                    "a complete revision proposal. Follow only the reviewed decision returned by that tool."
                 )
             # A single escaped record prevents control keys, slash commands and pasted newlines.
             line = "Harness request (JSON string): " + encode(prompt)
@@ -476,7 +491,19 @@ class CodexCLI:
                 require(isinstance(args, dict), 502, "unknown_tool", "Invalid CLI tool.")
                 check_content(args)
                 yield {"type": "tool", "kind": name, "status": "requested"}
+                if self.scope_pending and name not in (
+                    "harness_goal_scope",
+                    "harness_progress",
+                    "harness_question",
+                    "harness_questions",
+                ):
+                    await self.result(ident, "Call harness_goal_scope before further project operations.")
+                    continue
+                if name == "harness_goal_scope" and not self.scope_pending:
+                    await self.result(ident, "No human intervention is pending.")
+                    continue
                 if name in self.clients:
+                    self.finish_window("interaction_pending")
                     self.pending = (ident, "client_tool")
                     yield dict(type="client_tool", name=name, arguments=args)
                     return
@@ -484,12 +511,21 @@ class CodexCLI:
                 if tool.activity:
                     yield dict(type="activity", text=tool.activity)
                 outcome = await tool.handler(self.cfg, self.workspace, r, args)
+                if name == "harness_goal_scope":
+                    self.scope_pending = False
                 if outcome.event:
                     kind = outcome.event["type"]
                     if kind in ("permission", "question"):
+                        self.finish_window("interaction_pending")
                         self.pending = (ident, kind)
                         yield outcome.event
                         return
+                    if kind == "plan_revision":
+                        self.finish_window("plan_revision")
+                        yield outcome.event
+                        await self.result(ident, r.pop("revision_result"))
+                        self.open_window()
+                        continue
                     yield outcome.event
                 if outcome.content is not None:
                     await self.channel.send(dict(op="result", id=ident, content=outcome.content))

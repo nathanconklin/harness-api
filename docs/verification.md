@@ -7,12 +7,13 @@ This is an evaluation build. No live provider or operating-system isolation clai
 | Check | Result in this workspace |
 | --- | --- |
 | WSL 2 profile detection and configuration | Detected Linux 6.18.33.2-microsoft-standard-WSL2 with Python 3.14.4. Example live discovery correctly advertised zero qualified routes |
-| Offline contract suite | 224 tests passed, including guided defaults, optional image failures, Bubblewrap launch arguments, controller upgrades, concurrent startup, Codex and HTTPS timeouts, authorization, revocation, idle expiry, pairing, terminal rendering, CLI reuse, context recovery, mismatched completions and goal verification |
+| Offline contract suite | 305 tests passed. Coverage includes guided defaults, optional image failures, Bubblewrap launch arguments, controller upgrades, concurrent startup, Codex and HTTPS timeouts, authorization, revocation, idle expiry, pairing, terminal rendering, CLI reuse, context recovery, mismatched completions and goal verification |
 | Codex turn handling | Replaying a second startup after `UserPromptSubmit` reproduced `session_mismatch`. The updated controller blocked repeated secondary starts and accepted the original completion with one submission in both fresh and resumed sessions. Tests covered tool isolation, compaction, foreign hooks, duplicate submissions, interruptions, incorrect turn IDs and private report handling. A temporary installation successfully upgraded from controller `1df0e82176e5118b`. Live resume passed with both configured reasoning settings. |
 | Official Python SDK | Passed in-process with OpenAI Python 3.6.0, ASGI transport and fixture harnesses. Includes alias lookup, Chat, Responses, streaming, Conversations, uploads and image decoding |
 | Combined launcher | Passed offline tests with a simulated Codex controller, real in-memory TLS and headless Textual. Covered exact replies, timeout, credential and certificate failures, startup gating, authenticated requests, Q, Ctrl+C, hangup, a dashboard crash, cleanup and immediate restart. [Shell tests](../tests/test_launch_shell.py) verified argument forwarding in a Linux PTY with systemd stubbed. Attached dashboard tests covered one provider check, independent detach and exit when the owner stops. The WSL launcher passed its live startup prompt and rendered the owner dashboard under the real systemd user manager. A second terminal attached and detached without stopping the API. The Windows launcher remains unverified. |
 | Interactive Codex CLI | On WSL 2, Codex 0.179.0 listed the broker but initially exposed zero direct tools to the selected model. An offline Bubblewrap comparison confirmed both probe tools appeared with the direct namespace setting. Live qualification with `gpt-6.3-astra` passed isolated commands, progress, marker recall, native resume, questions, client functions, reference approvals and image input at both `xhigh` and `provider_default`. |
-| Deferred transports | App Server, Claude Code and Antigravity are excluded from live discovery. Their legacy transcript tests remain offline |
+| App Server steering | Offline tests cover RPC correlation, hooks, ordering, pending interactions, review, streaming, replay and recovery. A disposable isolated Codex 0.179.0 process acknowledged a steer on the active turn without a login or provider connection. Authenticated delivery and model behavior remain unverified. Each configured model and effort requires a live withheld-marker check before discovery. The live procedure below also tests planning and goals. |
+| Deferred transports | Claude Code and Antigravity are excluded from live discovery. Their legacy transcript tests remain offline |
 | In-memory mutual TLS | Passed with real TLS handshakes and Uvicorn HTTP parsing. Missing certificates, unrelated keys, missing keys and spoofed certificate headers were rejected |
 | Package and file checks | Python wheel built. Ruff lint and formatting passed. Bash and Node syntax, service XML, plist and documentation links checked |
 | HTTPS socket smoke test | The verified localhost HTTPS listener returned 200 for authenticated discovery, conversation and session lists, file listings, dashboard data and browser assets. Missing and invalid keys returned 401, with 429 at the configured failure limit. Provider-backed HTTP inference and browser interactions remain unverified. |
@@ -76,6 +77,12 @@ Use the [guided qualification steps](isolation.md#guided-live-checks) first. Aft
 ```bash
 python scripts/verify-live.py --profile wsl2 --model harness-api-codex --live
 python scripts/verify-live.py --profile wsl2 --model harness-api-codex-image --live
+```
+
+For [steering](steering.md) use an enrolled device with execution, steering, plan approval, session control and a goal budget. The test retains a project and consumes additional provider capacity. It checks each mode using a fresh random label generated after public activity begins, verifies a single uninterrupted turn and worker, compares SSE replay and history, and checks late rejection. Review the test plan and every command before approving the goal. A declined review stops the test.
+
+```bash
+python scripts/verify-live.py --profile wsl2 --model harness-api-codex --live --steering
 ```
 
 For the [image-only qualification](operations.md#qualify-image-generation), stop the app first. Start it normally after approval. You can substitute `--model gpt-image-2` in the image smoke test to exercise the verified alias. Use a device credential with session control and file download permissions for this test. The application key can generate images but cannot perform the separate session and artifact checks.

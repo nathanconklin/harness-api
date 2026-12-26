@@ -35,7 +35,7 @@ def backup(settings, destination, key_path, restore=False):
                 meta = parse(z.read("backup.json")) if "backup.json" in z.namelist() else None
                 if meta:
                     require(
-                        meta["format"] == 2 and meta["schema"] <= 2,
+                        meta["format"] == 2 and meta["schema"] <= 3,
                         409,
                         "backup_version",
                         "Unsupported backup format.",
@@ -63,7 +63,7 @@ def backup(settings, destination, key_path, restore=False):
             db = sqlite3.connect(Path(folder) / "harness.sqlite3")
             try:
                 require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
-                require(db.execute("PRAGMA user_version").fetchone()[0] <= 2)
+                require(db.execute("PRAGMA user_version").fetchone()[0] <= 3)
                 require(not db.execute("PRAGMA foreign_key_check").fetchone())
                 for cid, raw in db.execute("SELECT id,data FROM conversations").fetchall():
                     record = parse(raw)
@@ -90,7 +90,7 @@ def backup(settings, destination, key_path, restore=False):
             try:
                 src.backup(dst)
                 schema = dst.execute("PRAGMA user_version").fetchone()[0]
-                require(schema <= 2 and dst.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
+                require(schema <= 3 and dst.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
             finally:
                 src.close()
                 dst.close()

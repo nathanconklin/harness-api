@@ -8,7 +8,9 @@ from .contracts import limit_text, tokenizer, validate_result
 from .files import Files, validate_image
 from .planning import approve_plan, make_plan, plan_digest, policy_digest
 from .references import describe
+from .revisions import Revisions
 from .sessions import Sessions
+from .steering import Steering
 from .vision import prepare_images
 from .workspace import inspect_recovery, reconcile
 
@@ -20,6 +22,9 @@ def public_run(r):
         if k
         not in {
             "kid",
+            "initiator_kid",
+            "initiator_application",
+            "revision_result",
             "approved_by",
             "permission_policy",
             "dispatch_id",
@@ -119,6 +124,9 @@ class Runs:
         self.auth = auth
         self.cfg = db.settings
         self.sessions = Sessions(db, router)
+        self.steering = Steering(self)
+        self.revisions = Revisions(self)
+        self.sessions.on_stop = self.revisions.lost
         self.files = Files(db)
         self.parsers = asyncio.Semaphore(db.settings.limits.concurrent)
         self.tasks = {}
@@ -129,6 +137,8 @@ class Runs:
 
     def reconcile(self):
         with self.db.tx():
+            self.steering.recover()
+            self.revisions.recover()
             for row in self.db.sql("SELECT data FROM runs WHERE status IN ('queued','running')").fetchall():
                 r = json.loads(row[0])
                 r["uncertain"] = r["status"] == "running"
@@ -347,6 +357,8 @@ class Runs:
                 id=rid,
                 conversation_id=c["id"],
                 kid=who.kid,
+                initiator_kid=who.kid,
+                initiator_application=who.application,
                 created_at=self.db.clock.now(),
                 endpoint=endpoint,
                 prompt=prompt,
@@ -502,7 +514,16 @@ class Runs:
                     )
                     self.transition(r, "running")
                 async with asyncio.timeout(budget - r["elapsed"]):
-                    await self.consume(c, r, lease, started)
+                    c = dict(c, interventions=self.db.delivered(cid))
+                    self.steering.bind(r, lease)
+                    previous_elapsed = r["elapsed"]
+                    try:
+                        await self.consume(c, r, lease, started)
+                    except BaseException:
+                        r["elapsed"] = previous_elapsed + self.db.clock.mono() - started
+                        raise
+                    finally:
+                        self.steering.close(rid, "turn_ended")
         except asyncio.CancelledError:
             control = self.controls.pop(rid, "interrupted")
             if lease:
@@ -597,7 +618,11 @@ class Runs:
                 )
                 r["artifacts"].append(row["id"])
                 self.db.event(cid, rid, "artifact.created", {"file_id": row["id"]})
+            elif kind == "plan_revision":
+                check_content(event)
+                await self.revisions.wait(r, lease, event, started)
             elif kind in ("question", "permission", "client_tool"):
+                self.steering.close(rid, "interaction_pending")
                 require(
                     r["mode"] != "image", 502, "unexpected_interaction", "Image task cannot request access."
                 )
@@ -636,6 +661,7 @@ class Runs:
                     verified = event.get("status") == "verified"
                 self.db.event(cid, rid, kind + ".updated", event)
                 self.db.put_run(r)
+        self.steering.close(rid, "turn_ended")
         r["elapsed"] += self.db.clock.mono() - started
         self.auth.current(r["kid"])
         if not self.router.registry.simulation:
@@ -801,6 +827,7 @@ class Runs:
         i = self.db.interaction(iid, who.owner)
         self.db.conversation_for(who, i["conversation_id"])
         kind = i["kind"]
+        require(kind in ("question", "permission", "client_tool"), 409, "stale_interaction")
         who.need(
             "permissions:decide"
             if kind == "permission"
@@ -981,7 +1008,10 @@ class Runs:
                 "state_conflict",
                 "Run cannot transition.",
             )
-            if r["status"] == "running":
+            if r["status"] == "running" or (
+                cid in self.revisions.live and self.revisions.live[cid][0]["id"] == rid
+            ):
+                self.steering.close(rid, status)
                 self.controls[rid] = status
                 task = self.tasks[cid]
                 task.cancel()
@@ -1003,4 +1033,5 @@ class Runs:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*self.steering.tasks, return_exceptions=True)
         await self.sessions.shutdown()

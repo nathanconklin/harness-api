@@ -66,7 +66,11 @@ The launcher receives `--policy <json> -- <executable> <args...>` using an argum
 
 ## Adapter status
 
-Only the interactive Codex CLI is registered for live use. The registry checks `transport: codex-cli` along with the approved WSL 2 binary, launcher, profile and feature report. Old App Server reports cannot activate this driver. Claude Code and Antigravity remain deferred. The common driver interface handles startup, a sequence of turn events, health and shutdown.
+Guided qualification defaults to `codex-app-server` for text and `codex-cli` for images. The registry verifies the approved WSL 2 binary, launcher, environment and capability report. Claude Code and Antigravity remain deferred. The optional [adapter contract](../src/harness_api/adapters/steering.py) declares eligible modes, ordering, acknowledgment and delivery evidence.
+
+The [App Server driver](../src/harness_api/adapters/codex_app_server.py) uses private stdio inside the same isolated controller. It checks login, workspace, read-only sandbox, model, thread and session identity. The only native user input paths are the original `turn/start` and a guarded `turn/steer` with `expectedTurnId`. Managed MCP calls must match both session and thread. Unsolicited native server requests are denied. The controller checks a prepared digest for each human input and waits for native completion as well as a matching Stop hook. Native resume uses `thread/resume`. A steering request never starts or resumes a worker.
+
+### Terminal transport
 
 A compatible conversation reuses one pseudo-terminal. Codex receives `--no-daemon --no-alt-screen --sandbox read-only --ask-for-approval never` and the selected model and effort at startup. Project tools are separate from this controller.
 
@@ -78,7 +82,7 @@ The controller checks each MCP tool call against the active session using [Codex
 
 Codex can emit another [`SessionStart` after context compaction](https://developers.openai.com/codex/hooks/). The controller accepts `source=compact` only for the confirmed session. Compaction preserves the prepared prompt and current turn. An `Interrupt` ends the turn without an answer. See [private failure diagnostics](operations.md#private-codex-failure-summary) for startup errors.
 
-If qualified for resume, the driver tries `codex resume <uuid>` on a compatible restart. An exit or timeout before submission permits one reconstruction from bounded durable context. A mismatched session fails closed. An uncertain dispatch requires review before continuing. Changes to model, effort, instructions, tools or mode trigger a new worker. The separate image route accepts one new regular PNG under the active thread's private `generated_images` directory after the matching stop hook. Image tasks have no project tools. The service validates image dimensions and format, stores a normalized artifact and returns its bytes in base64.
+If qualified for resume, the terminal driver tries `codex resume <uuid>` on a compatible restart. An exit or timeout before submission permits one reconstruction from bounded durable context. A mismatched session fails closed. An uncertain dispatch requires review before continuing. Changes to model, effort, instructions, tools or mode trigger a new worker. The separate image route accepts one new regular PNG under the active thread's private `generated_images` directory after the matching stop hook. Image tasks have no project tools. The service validates image dimensions and format, stores a normalized artifact and returns its bytes in base64.
 
 ### Managed tool authorization
 
@@ -102,6 +106,7 @@ The defaults are an empty exclusion list and enabled client functions. An unknow
 | `harness_question`, `harness_questions` | Qualified questions. The user must supply the answer |
 | `harness_view_image` | Qualified image input and an image supplied for this turn |
 | `harness_propose_checks` | Planning with isolated commands. Recording commands does not authorize execution |
+| `harness_goal_scope` | Assesses goal steering and holds a pending material change for explicit review. Excluding this tool disables steering for goals. |
 | `harness_task` | Goal with approved tasks. Independent checks determine success |
 
 The controller limits `mcp_servers.harness.enabled_tools` to the resolved names and sets [per-tool approval](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-mcp/src/server.rs#L559-L583) to `approve` in a read-only, session-specific configuration. It checks the registration against that configuration before launching Codex. Tool-free startup and image generation omit the MCP server. Other Codex installations and global settings are unaffected.

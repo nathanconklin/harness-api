@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
@@ -27,6 +28,14 @@ class Driver(Protocol):
 
 
 LIVE_DRIVERS = {"codex": CodexCLI}
+
+
+def driver_type(cfg, route):
+    if route == CODEX and cfg.harnesses["codex"].text_transport == "codex-app-server":
+        from .codex_app_server import CodexAppServer
+
+        return CodexAppServer
+    return LIVE_DRIVERS[ROUTES[route]]
 
 
 def hash_file(path):
@@ -61,6 +70,7 @@ class Registry:
         self.starts = self.stops = 0
         self.commands = []
         self.hold = asyncio.Event()
+        self.interventions = []
         self.fail_resume = False
         self.reports = {}
         self.assets = {}
@@ -73,7 +83,7 @@ class Registry:
                     else ["fixture", "client_tools", "questions", "permissions", "resume", "image_input"]
                 }
                 if provider == "codex" and route != IMAGE:
-                    self.reports[route]["features"].append("turn_settings")
+                    self.reports[route]["features"].extend(["turn_settings", "steering"])
                 continue
             try:
                 report = self.validate(route, provider)
@@ -120,7 +130,7 @@ class Registry:
             raise ValueError("Run platform and adapter qualification.")
         report = json.loads(cfg.isolation.qualification.read_text())[route]
         for name, value in dict(
-            transport=LIVE_DRIVERS[provider].transport,
+            transport=driver_type(cfg, route).transport,
             profile=profile,
             version=h.qualified_version,
             executable_sha256=hash_file(binary),
@@ -139,10 +149,29 @@ class Registry:
         features = report["features"]
         if not isinstance(features, list) or not all(isinstance(x, str) for x in features):
             raise ValueError("Missing capability report.")
-        if set(features) - LIVE_DRIVERS[provider].capabilities(route) or (
+        if report["transport"] == "codex-app-server" and "steering" not in features:
+            raise ValueError("Repeat live steering qualification.")
+        if set(features) - driver_type(cfg, route).capabilities(route) or (
             "read_reference" in features and not {"isolated_commands", "permissions"} <= set(features)
         ):
             raise ValueError("Unsupported capabilities in qualification report.")
+        if "steering" in features and not probe:
+            evidence = report.get("evidence", {})
+            tested = {
+                (e["requested"]["underlying_model"], e["requested"]["reasoning_effort"])
+                for e in evidence.get("text", [])
+                if e.get("steering") == "passed" and e.get("transport") == report["transport"]
+            }
+            if (
+                report.get("environment") != qualification_identity(cfg)
+                or evidence.get("isolation") != "passed"
+                or not all(
+                    (model, effort) in tested
+                    for model, options in h.models.items()
+                    for effort in options.efforts
+                )
+            ):
+                raise ValueError("Repeat live steering qualification.")
         if h.default_model not in h.models:
             raise ValueError("Unknown default model.")
         for name, m in h.models.items():
@@ -185,6 +214,18 @@ class Registry:
             return effective_features(self.cfg.harnesses["codex"], features)
         return features
 
+    def steering(self, route):
+        if self.available(route) and "steering" in self.features(route):
+            driver = Mock if self.simulation else driver_type(self.cfg, route)
+            caps = driver.steering_capabilities()
+            if (
+                route == CODEX
+                and "harness_goal_scope" in self.cfg.harnesses["codex"].disabled_managed_tools
+            ):
+                caps = replace(caps, modes=tuple(m for m in caps.modes if m != "goal"))
+            return caps
+        return None
+
     def driver(self, route, workspace) -> Driver:
         require(self.available(route), 503, "adapter_unavailable", "Check adapter qualification.")
         if self.simulation:
@@ -196,4 +237,4 @@ class Registry:
             "qualification_changed",
             "Requalify the adapter.",
         )
-        return LIVE_DRIVERS[ROUTES[route]](self.cfg, route, workspace, self.features(route))
+        return driver_type(self.cfg, route)(self.cfg, route, workspace, self.features(route))

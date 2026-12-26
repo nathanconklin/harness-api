@@ -38,6 +38,7 @@ class Sessions:
         self.epoch = defaultdict(int)
         self.expiring = set()
         self.closing = False
+        self.on_stop = None
 
     def protected(self, cid):
         pending = self.db.pending(cid)
@@ -216,6 +217,8 @@ class Sessions:
         lease = self.live.get(cid)
         if not lease:
             return
+        if self.on_stop:
+            self.on_stop(cid)
         lease.state = "stopping"
         revision = self.epoch[cid]
         self.disarm(cid)

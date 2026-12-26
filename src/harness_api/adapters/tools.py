@@ -88,6 +88,19 @@ async def propose(cfg, workspace, run, args):
     )
 
 
+async def goal_scope(cfg, workspace, run, args):
+    if args == {"assessment": "within_scope"}:
+        return Outcome("Continue only the approved objective.")
+    require(
+        set(args) == {"assessment", "objective", "tasks", "criteria", "checks"}
+        and args["assessment"] == "revision"
+        and isinstance(args["objective"], str)
+        and 0 < len(args["objective"].strip()) <= 8192
+    )
+    details = proposal({k: args[k] for k in ("tasks", "criteria", "checks")})
+    return Outcome(event=dict(type="plan_revision", objective=args["objective"], proposal=details))
+
+
 async def task(cfg, workspace, run, args):
     return Outcome(
         "Progress recorded.", dict(type="progress", index=args.get("index"), status=args.get("status"))
@@ -117,6 +130,7 @@ class ManagedTool:
     features: tuple[str, ...] = ()
     available: Callable = lambda cfg, run: True
     activity: str | None = None
+    required: tuple[str, ...] | None = None
 
     def schema(self, name, cfg, run):
         props = self.properties(cfg, run) if callable(self.properties) else self.properties
@@ -124,7 +138,10 @@ class ManagedTool:
             name=name,
             description=self.description,
             inputSchema=dict(
-                type="object", properties=props, required=list(props), additionalProperties=False
+                type="object",
+                properties=props,
+                required=list(self.required or props),
+                additionalProperties=False,
             ),
         )
 
@@ -168,6 +185,20 @@ MANAGED_TOOLS = {
         propose,
         modes=("plan",),
         features=("isolated_commands",),
+    ),
+    "harness_goal_scope": ManagedTool(
+        "After human steering assess the approved goal before further work. Use within_scope alone for unchanged scope. For revision supply the full revised objective, tasks, criteria and independent checks for approval.",
+        {
+            "assessment": {"type": "string", "enum": ["within_scope", "revision"]},
+            "objective": {"type": "string"},
+            "tasks": strings,
+            "criteria": strings,
+            "checks": {"type": "array", "items": strings},
+        },
+        goal_scope,
+        required=("assessment",),
+        modes=("goal",),
+        features=("steering",),
     ),
     "harness_task": ManagedTool(
         "Report progress for an approved task by 1-based index. Only the supervisor can mark work verified.",

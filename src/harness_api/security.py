@@ -16,9 +16,13 @@ APP_POLICY = "env-application"
 APP_PATHS = {
     "GET": re.compile(
         r"/v1/(?:models(?:/.+)?|harness/(?:capabilities|conversations)|responses/[^/]+"
+        r"|harness/runs/run_[a-f0-9]{32}(?:/steering/steer_[a-f0-9]{32})?"
+        r"|harness/conversations/conv_[a-f0-9]{32}/(?:events|steering)"
         r"|conversations/[^/]+(?:/items(?:/[^/]+)?)?)"
     ),
-    "POST": re.compile(r"/v1/(?:chat/completions|responses|images/generations|conversations)"),
+    "POST": re.compile(
+        r"/v1/(?:chat/completions|responses|images/generations|conversations|harness/runs/run_[a-f0-9]{32}/steer)"
+    ),
 }
 SENSITIVE = re.compile(
     r"hapi_[a-f0-9]{24}\.[a-zA-Z0-9_-]{43}|\b(?:sk-|ghp_|gho_)[a-zA-Z0-9_-]{16,}|(?i:bearer\s+)[\w.~-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
@@ -164,6 +168,7 @@ class Auth:
                         "conversations:read",
                         "conversations:write",
                         "runs:execute",
+                        "runs:steer",
                         "settings:override_effort",
                         "interactions:answer",
                     },

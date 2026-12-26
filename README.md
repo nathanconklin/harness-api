@@ -2,9 +2,87 @@
 
 # Harness API
 
-Harness API gives your applications a personal HTTPS gateway to persistent Codex CLI sessions on WSL 2.
+Harness API gives your applications a personal HTTPS gateway to persistent Codex CLI sessions.
 
-## Start the app
+Its interfaces fall into two categories: established OpenAI-compatible APIs for ordinary AI applications, and native Harness APIs for advanced agent execution and lifecycle management.
+
+Clients can use normal chat without invoking `/plan` or `/goal`. Normal chat still runs through the underlying harness rather than directly against a foundation model.
+
+## 2. OpenAI Compatibility Layer
+
+These API families originate with OpenAI; they are not inventions of the Harness API project. Chat Completions in particular is a widely adopted de facto industry convention, rather than a formal interoperability standard.
+
+| API family | Representative endpoint | Purpose |
+|---|---|---|
+| Chat Completions API | `POST /v1/chat/completions` | Conversational inference and streaming |
+| Responses API | `POST /v1/responses` | Richer inference and agentic interactions |
+| Images API | `POST /v1/images/generations` | Image generation |
+| Models API | `GET /v1/models` | Model discovery |
+| Files API | `POST /v1/files` | File upload and management |
+| Conversations API | `/v1/conversations` | Persistent conversation management |
+
+Chat Completions provides a familiar interface for existing chat applications. Responses provides a newer OpenAI interface for richer interactions. Files and Conversations manage resources, while Models provides discovery.
+
+### Execution modes
+
+Harness API distinguishes three execution modes, independently of the API family used to access it:
+
+- **Normal:** General chat and ordinary requests.
+- **Plan:** Read-only planning, revision and approval.
+- **Goal:** Execution against an approved objective with independent verification.
+
+Model and reasoning-effort overrides, streaming and persistent context are available subject to configuration and permissions.
+
+**Compatibility note:** An endpoint with an OpenAI-compatible name does not necessarily implement the entire OpenAI specification. The table identifies interface families and representative routes; exact coverage should be documented and verified against the current implementation.
+
+<div style="page-break-after: always;"></div>
+
+## 3. Native Harness API Layer
+
+The `/v1/harness/` namespace contains project-specific extensions that expose agent execution and operational controls beyond ordinary inference APIs.
+
+| Capability | Purpose |
+|---|---|
+| Sessions | Start, stop, restart and monitor harness sessions |
+| Runs | Pause, resume and cancel execution |
+| Plans | Manage and approve execution plans |
+| Interactions | Answer agent questions and permission requests |
+| Events | Stream and replay conversation activity |
+| Workspace management | Attach, list, replace and remove files |
+| [Real-time steering](docs/steering.md) | Submit free-form instructions to an active turn |
+
+Files are associated with persistent conversation workspaces rather than temporary terminals. Removing a file does not guarantee that information already read by the agent disappears from its context.
+
+Real-time steering is distinct from deterministic pause, resume and cancellation controls. On a qualified Codex text route, `POST /v1/harness/runs/{run_id}/steer` sends an instruction to the active turn and reports delivery status without restarting execution.
+
+## 4. Logical Architecture
+
+```text
+                    Client Applications
+                            |
+          +-----------------+-----------------+
+          |                                   |
+  OpenAI Compatibility Layer          Native Harness API Layer
+  Chat Completions, Responses         Sessions, Runs, Plans
+  Images, Models, Files               Interactions, Events
+  Conversations                       Workspace, Steering*
+          |                                   |
+          +-----------------+-----------------+
+                            |
+                     Harness API Core
+           Execution, persistence, security,
+                  isolation and streaming
+                            |
+                    Harness Adapter Layer
+          +-----------------+-----------------+
+          |                 |                 |
+       Codex CLI        Claude Code       Antigravity
+       Implemented        Future            Future
+
+  * Requires live Codex App Server qualification
+```
+
+## 5. Start the app
 
 From the project folder, run the command for your terminal.
 
@@ -31,7 +109,7 @@ Typing `test` starts real requests, including an extra image test if selected. R
 
 **Each new API session** sends one small real prompt to Codex. This uses provider capacity. The app waits up to 60 seconds for the exact reply, checks authenticated HTTPS access, and opens for requests when the terminal displays live data. Failure stops the launch. The test leaves no saved conversation.
 
-## Capabilities
+## 6. Capabilities
 
 [![Applications connect through one HTTPS gateway to separate Codex workspaces.](docs/images/01-what-is-harness-api.png)](docs/images/01-what-is-harness-api.png)
 
@@ -73,7 +151,7 @@ From a remote client with the required [device key permissions](docs/api.md#appl
 
 A personal HTTPS gateway for persistent, local agent sessions. The FastAPI service owns conversations, files, approvals, replay and idle timers. One supervisor owns each SQLite data root. Portable protocol adapters communicate with a separate isolation launcher.
 
-**The only live integration is the interactive Codex CLI on WSL 2.** A compatible conversation keeps one terminal until you stop it or its idle timer expires. Text and image routes require separate qualification. Codex App Server, Claude Code, Antigravity and other native execution profiles are deferred. The [verification report](docs/verification.md) lists remaining live checks. The fixture can serve test requests and drive both dashboards without a provider login.
+**Codex on WSL 2 supports [real-time steering](docs/steering.md) after live qualification.** Guided setup selects the isolated Codex App Server for text. Clients can send instructions during normal work, planning and goal execution without starting another turn. The terminal transport remains available for images and explicit text rollback. Compatible conversations reuse one worker until shutdown or idle expiry. Claude Code, Antigravity and other native execution profiles remain deferred. See the [verification report](docs/verification.md) for release checks.
 
 | Persistent conversations | Access and isolation |
 | --- | --- |

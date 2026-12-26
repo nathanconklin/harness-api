@@ -158,6 +158,7 @@ def setup_route(base, data, force=False):
         launcher_sha256={"wsl2": report["launcher_sha256"]},
     )
     data["harnesses"]["codex"].update(
+        text_transport=report["transport"],
         executable={"wsl2": binary},
         credential_ref=report["credential_ref"],
         qualified_version=report["version"],

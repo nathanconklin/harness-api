@@ -45,7 +45,7 @@ FAILURE_CODES = (
         "codex_start_timeout codex_terminal_timeout codex_hook_timeout codex_submit_timeout "
         "codex_reply_timeout codex_interrupted codex_unexpected_event codex_hook_rejected "
         "codex_login codex_connection codex_hook_failed codex_capacity codex_model codex_tools "
-        "worker_exited protocol_error isolation_failed unknown_tool invalid_output empty_output "
+        "steering_unavailable steering_unconfirmed turn_failed provider_rejected invalid_rpc worker_exited protocol_error isolation_failed unknown_tool invalid_output empty_output "
         "probe_failed missing_tools wrong_reply unexpected_event sandbox_error cgroup_unavailable "
         "image_directory_missing image_missing image_ambiguous image_timeout invalid_image".split()
     )

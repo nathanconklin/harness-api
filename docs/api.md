@@ -10,7 +10,7 @@ The launcher registers `HARNESS_API_KEY` from the project-root `.env`. Press **K
 
 Send the key in the HTTP `Authorization` header using the Bearer scheme, including for streaming requests and calls to localhost. With an OpenAI-compatible SDK, pass the raw key as `api_key`. Missing or invalid credentials return HTTP 401. An operation outside the key's permissions returns HTTP 403.
 
-The application key supports model and capability discovery, Codex Chat Completions and Responses, client function results, and image generation when enabled. It can create, list, read and continue its own conversations and read their items and responses. All clients using this key share that history. Personal conversations are hidden from these clients. The owner can still monitor application sessions. Rotation preserves history and retry records on the same installation.
+The application key supports [steering and limited run replay](steering.md) on its own runs, model and capability discovery, Codex Chat Completions and Responses, client function results, and image generation when enabled. It can create, list, read and continue its own conversations and read their items and responses. All clients using this key share that history. Personal conversations are hidden from these clients. The owner can still monitor application sessions. Rotation preserves history and retry records on the same installation.
 
 Use a device key with the appropriate policy for file access, underlying model overrides, approvals, run controls, dashboard access or the public mTLS listener. See [application key management](operations.md#application-key).
 
@@ -110,6 +110,9 @@ All paths below are relative to `/v1`. Collection pages use `limit` and `after` 
 | POST `/harness/conversations/import` | Submit raw portable ZIP bytes. Creates new IDs and clears approvals |
 | POST `/harness/conversations/{cid}/runs` | Submit Responses-style input, optionally mode, plan ID and revision, expected conversation version. Returns 202 and run state |
 | GET `/harness/runs/{rid}`, POST `/harness/runs/{rid}/{pause,resume,cancel}` | Read progress, pause, resume or cancel. After reviewing uncertain effects, resume with `{"side_effects_reconciled":true}` |
+| POST `/harness/runs/{rid}/steer` | [Send a human instruction](steering.md) using `X-Harness-Turn-Id` and `Idempotency-Key` |
+| GET `/harness/runs/{rid}/steering/{sid}`, GET `/harness/conversations/{cid}/steering` | Delivery evidence and intervention history. Filter with `run_id` |
+| POST `/harness/plans/{pid}/approve`, POST `/harness/plans/{pid}/reject` | [Decide a pending goal revision](steering.md#plans-and-goals) on the original turn |
 | GET `/harness/runs/{rid}/recovery` | Review changed paths, before and after hashes and a workspace digest for a paused or interrupted run |
 | GET `/harness/conversations/{cid}/interactions` | List pending interactions. Use `status=resolved` for answered requests |
 | POST `/harness/interactions/{iid}/{ack,answer,decision}` | Acknowledge, submit grouped answers or decide an exact permission |
@@ -151,13 +154,13 @@ Upload a file with purpose `user_data`. Attach the original with `{"file_id":"fi
 
 Inspection supports UTF-8, BOM-marked UTF-16, JSON, CSV, TSV and bounded text extraction from PDF, DOCX, XLSX and PPTX. Office extraction rejects external relationships and embedded active content. Encrypted PDFs and OCR are unsupported. Keep original bytes for fidelity. For qualified image input use a new user message with a Responses `input_image` or Chat `image_url` part. Supply a file ID or a base64 data URI. Up to four still JPEG, PNG or WebP images are normalized to PNG. Remote URLs are rejected.
 
-Portable ZIP format 2 carries history, plans, criteria, task progress, sanitized events, pending interactions and workspace members with SHA-256 digests. Export requires a settled workspace. Pending questions can remain open. Import verifies paths and member hashes and assigns new resource IDs. Ordinary pending questions can be answered on the imported project. Prior goal progress, permissions and client operations are historical. Review commands before reapproving a plan. No native login, grant or automatic execution transfers. Version 1 exports are still accepted. Treat imports as untrusted project content. Hashes alone cannot establish who produced an archive.
+Portable ZIP format 3 adds human interventions when present. Format 2 carries history, plans, criteria, task progress, sanitized events, pending interactions and workspace members with SHA-256 digests. Export requires a settled workspace. Pending questions can remain open. Import verifies paths and member hashes and assigns new resource IDs. Ordinary pending questions can be answered on the imported project. Prior goal progress, permissions and client operations are historical. Review commands before reapproving a plan. No native login, grant or automatic execution transfers. Version 1 exports are still accepted. Treat imports as untrusted project content. Hashes alone cannot establish who produced an archive.
 
 ## Conversations, interaction and replay
 
 Use `/plan <objective>` to ask for a read-only plan. With no configured checks, a new standalone live `/goal <objective>` starts with read-only planning. Review the revision, workspace, criteria, task list and exact argument arrays. Operator-configured `goal_checks` take precedence over proposals. An approval applies to that revision. Submit `/goal plan_…@1` with approval scope or approve the current revision separately and send `/goal`. A changed workspace or revoked approving key requires another review.
 
-The supervisor checks results independently in read-only isolation. It can return failed diagnostics to Codex for correction within the configured budgets. A missing command, missing checks or exhausted attempts leave the goal paused. Inspect the run's `tasks`, `steps`, `blocker` and elapsed time. Check evidence includes command and output hashes and exit codes. If different checks are needed, cancel the paused attempt and request a revised plan.
+The supervisor checks results independently in read-only isolation. It can return failed diagnostics to Codex for correction within the configured budgets. A missing command, missing checks or exhausted attempts leave the goal paused. Inspect the run's `tasks`, `steps`, `blocker` and elapsed time. Check evidence includes command and output hashes and exit codes. While a goal is active, [request a revision](steering.md#plans-and-goals) through steering. If different checks are needed after a pause, cancel the paused attempt and request a revised plan.
 
 The CLI can ask a group of text, yes/no, single choice or multiple choice questions. A recommended option is a hint. Answer each ID in one submission. An ordinary chat client may respond to one pending text question on the same endpoint. Approval always requires the dedicated permission operation.
 

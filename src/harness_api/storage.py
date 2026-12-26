@@ -39,7 +39,17 @@ CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,owner TEXT,cid TEXT REFEREN
 CREATE TABLE IF NOT EXISTS audit(ts REAL, key_id TEXT, action TEXT, resource TEXT, outcome TEXT);
 CREATE TABLE IF NOT EXISTS checkpoints(
     cid TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE, revision INTEGER, sha TEXT);
-PRAGMA user_version=2;
+CREATE TABLE IF NOT EXISTS steering_instructions(
+    id TEXT PRIMARY KEY, cid TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    rid TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    turn_token TEXT NOT NULL, native_thread_id TEXT, native_turn_id TEXT, generation INTEGER,
+    initiator_kid TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL,
+    submitted_at REAL NOT NULL, sending_at REAL, acknowledged_at REAL, delivered_at REAL,
+    received_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL, evidence TEXT, error_code TEXT,
+    anchor TEXT, UNIQUE(cid,received_seq));
+CREATE INDEX IF NOT EXISTS steering_run ON steering_instructions(rid,received_seq);
+CREATE INDEX IF NOT EXISTS steering_pending ON steering_instructions(status,turn_token);
+PRAGMA user_version=3;
 """
 
 
@@ -102,9 +112,9 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.sql("PRAGMA foreign_keys=ON")
         self.sql("PRAGMA synchronous=EXTRA")
-        if self.sql("PRAGMA user_version").fetchone()[0] > 2:
+        if self.sql("PRAGMA user_version").fetchone()[0] > 3:
             raise ValueError("Database is newer than this service")
-        self.db.executescript(SCHEMA)
+        self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
 
     def close(self):
         self.db.close()
@@ -238,17 +248,17 @@ class Store:
         )
 
     def event(self, cid, rid, kind, data=None):
-        self.sql(
-            """INSERT INTO events SELECT ?,coalesce(max(seq),0)+1,?,?,?,? FROM events WHERE cid=?""",
+        return self.sql(
+            """INSERT INTO events SELECT ?,coalesce(max(seq),0)+1,?,?,?,? FROM events WHERE cid=? RETURNING seq""",
             cid,
             rid,
             self.clock.now(),
             kind,
             encode(data or {}),
             cid,
-        )
+        ).fetchone()[0]
 
-    def events(self, cid, after, limit=100):
+    def events(self, cid, after, limit=100, rid=None):
         return [
             dict(
                 id=row["seq"],
@@ -259,7 +269,12 @@ class Store:
                 data=json.loads(row["data"]),
             )
             for row in self.sql(
-                "SELECT * FROM events WHERE cid=? AND seq>? ORDER BY seq LIMIT ?", cid, after, limit
+                "SELECT * FROM events WHERE cid=? AND seq>? AND (? IS NULL OR rid=?) ORDER BY seq LIMIT ?",
+                cid,
+                after,
+                rid,
+                rid,
+                limit,
             )
         ]
 
@@ -297,6 +312,16 @@ class Store:
     def workspace(self, cid):
         return self.root / "conversations" / cid / "workspace"
 
+    def delivered(self, cid):
+        return [
+            dict(row)
+            for row in self.sql(
+                """SELECT id,anchor,message FROM steering_instructions
+            WHERE cid=? AND status='delivered' ORDER BY received_seq""",
+                cid,
+            )
+        ]
+
     def verify_checkpoint(self, cid):
         """SQLite is authoritative. A checkpoint may predate a later committed edit."""
         c = self.conv(cid)
@@ -316,6 +341,11 @@ class Store:
                 and record["generation"] <= c["generation"]
                 and record["workspace"] <= c["workspace_version"]
                 and (record["revision"] < c["rev"] or record["history_hash"] == digest(c["history"]))
+                and (
+                    record["revision"] < c["rev"]
+                    or "steering_hash" not in record
+                    or record["steering_hash"] == digest(self.delivered(cid))
+                )
             )
         except (OSError, ValueError, KeyError, TypeError):
             valid = False
@@ -331,6 +361,7 @@ class Store:
         record = {
             "revision": c["rev"],
             "history_hash": digest(c["history"]),
+            "steering_hash": digest(self.delivered(cid)),
             "workspace": c["workspace_version"],
             "pending": [r["id"] for r in self.pending(cid)],
             "generation": c["generation"],

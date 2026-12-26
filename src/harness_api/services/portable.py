@@ -24,6 +24,17 @@ RUN = {
 PLAN = {"revision", "text", "checks", "tasks", "criteria"}
 QUESTION = {"kind", "questions", "run_id", "justification", "operation", "name"}
 EVENT = {"seq", "ts", "rid", "kind"}
+INTERVENTION = {
+    "id",
+    "rid",
+    "status",
+    "message",
+    "submitted_at",
+    "acknowledged_at",
+    "delivered_at",
+    "received_seq",
+    "last_seq",
+}
 
 
 def select(record, keys):
@@ -53,6 +64,15 @@ def snapshot(db, c):
             for row in db.sql("SELECT data FROM interactions WHERE cid=? AND status='pending'", cid)
         ],
     )
+    interventions = [
+        *c.get("imported", {}).get("steering", []),
+        *(
+            select(dict(row), INTERVENTION)
+            for row in db.sql("SELECT * FROM steering_instructions WHERE cid=? ORDER BY received_seq", cid)
+        ),
+    ]
+    if interventions:
+        result.update(format=3, steering=interventions)
     if prior := c.get("imported"):
         for key in ("runs", "events", "pending"):
             result[key] = prior[key] + result[key]
@@ -61,11 +81,24 @@ def snapshot(db, c):
 
 def validate(manifest, content, limits):
     fields(
-        manifest, {"format", "history", "plans", "model", "metadata", "runs", "events", "pending", "files"}
+        manifest,
+        {
+            "format",
+            "history",
+            "plans",
+            "model",
+            "metadata",
+            "runs",
+            "events",
+            "pending",
+            "files",
+            "steering",
+        },
     )
     require(
         type(manifest.get("format")) is int
-        and manifest.get("format") in (1, 2)
+        and manifest.get("format") in (1, 2, 3)
+        and ("steering" in manifest) == (manifest.get("format") == 3)
         and all(n.startswith("workspace/") for n in content)
     )
     if manifest["format"] == 1:
@@ -94,6 +127,29 @@ def validate(manifest, content, limits):
             and isinstance(run.get("artifacts", []), list)
             and all(isinstance(x, str) for x in run.get("artifacts", []))
         )
+    steering = manifest.get("steering", [])
+    require(isinstance(steering, list) and len(steering) <= limits.max_entries)
+    seen = set()
+    run_ids = {r["id"] for r in manifest["runs"]}
+    for entry in steering:
+        fields(entry, INTERVENTION)
+        require(
+            set(entry) == INTERVENTION
+            and isinstance(entry["id"], str)
+            and entry["id"] not in seen
+            and isinstance(entry["rid"], str)
+            and entry["rid"] in run_ids
+            and entry["status"] in ("delivered", "failed", "rejected", "uncertain")
+            and isinstance(entry["message"], str)
+            and len(entry["message"]) <= limits.steering_bytes
+            and all(type(entry[k]) is int and entry[k] > 0 for k in ("received_seq", "last_seq"))
+            and entry["received_seq"] <= entry["last_seq"]
+            and all(
+                type(entry[k]) in (float, int, type(None))
+                for k in ("submitted_at", "acknowledged_at", "delivered_at")
+            )
+        )
+        seen.add(entry["id"])
     for event in manifest["events"]:
         require(isinstance(event.get("rid", ""), (str, type(None))))
     pending_runs = set()
@@ -131,6 +187,10 @@ def restore_progress(svc, who, c, manifest, written):
     for event in manifest["events"]:
         event["rid"] = runs.get(event.get("rid"))
     progress = c["imported"] = dict(runs=manifest["runs"], events=manifest["events"], pending=[])
+    if manifest.get("steering"):
+        progress["steering"] = [
+            dict(row, id=uid("steer"), rid=runs[row["rid"]]) for row in manifest["steering"]
+        ]
     for pending in manifest["pending"]:
         rid = pending["run_id"] = runs.get(pending["run_id"])
         require(rid)

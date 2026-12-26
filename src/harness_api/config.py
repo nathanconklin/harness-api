@@ -31,7 +31,7 @@ ALIASES = {
     },
 }
 SCOPES = set(
-    "dashboard:read dashboard:host models:read conversations:read conversations:write conversations:delete conversations:export conversations:import files:read files:write runs:execute runs:control interactions:answer permissions:decide plans:approve settings:override_model settings:override_effort sessions:control".split()
+    "dashboard:read dashboard:host models:read conversations:read conversations:write conversations:delete conversations:export conversations:import files:read files:write runs:execute runs:steer runs:control interactions:answer permissions:decide plans:approve settings:override_model settings:override_effort sessions:control".split()
 )
 
 
@@ -69,6 +69,8 @@ class Model(Strict):
 
 
 class Harness(Strict):
+    # Older configurations keep their pinned transport until guided qualification.
+    text_transport: Literal["codex-cli", "codex-app-server"] | None = None
     enabled: bool = False
     executable: dict[str, str] = {}
     qualified_version: str = ""
@@ -135,6 +137,9 @@ class Internet(Strict):
 
 
 class Limits(Strict):
+    steering_bytes: PositiveInt = 32768
+    steering_pending: PositiveInt = 16
+    steering_ack: PositiveInt = 15
     startup: PositiveInt = 60
     restore: PositiveInt = 120
     shutdown: PositiveInt = 15

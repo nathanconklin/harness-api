@@ -14,6 +14,7 @@ from ..services.files import info, safe
 from ..services.parsing import prepare, process
 from ..services.planning import approve_plan
 from ..services.runs import append, public_run
+from ..services.steering import public as intervention
 from ..services.workspace import inspect_recovery
 from .inference import body, key, version
 
@@ -284,7 +285,73 @@ async def lifecycle(cid: str, action: str, request: Request):
 @router.get("/harness/runs/{rid}")
 async def run(rid: str, request: Request):
     svc, w = context(request, "conversations:read")
-    return public_run(svc.db.run(rid, w.owner))
+    record = svc.steering.readable(w, rid)
+    view = public_run(record)
+    if w.application:
+        view = {k: record[k] for k in ("id", "conversation_id", "status", "mode")}
+    view["steering"] = svc.steering.snapshot(w, record)
+    return view
+
+
+@router.post("/harness/runs/{rid}/steer")
+async def steer(rid: str, request: Request, response: Response):
+    svc, who = context(request, "runs:steer", "runs:execute", "conversations:read", "conversations:write")
+    data = await body(request)
+    who = svc.auth.current(who.kid)
+    result, duplicate = svc.steering.submit(
+        who, rid, data, request.headers.get("x-harness-turn-id"), key(request)
+    )
+    response.status_code = 200 if duplicate else 202
+    return result
+
+
+@router.get("/harness/runs/{rid}/steering/{sid}")
+async def steering_status(rid: str, sid: str, request: Request):
+    svc, who = context(request, "conversations:read")
+    run = svc.steering.readable(who, rid)
+    record = intervention(svc.steering.record(rid, sid))
+    if not svc.steering.authorized(who, run):
+        record.pop("turn_id")
+    return record
+
+
+def history_filter(svc, who, cid, request):
+    svc.db.conversation_for(who, cid)
+    require(len(request.query_params.getlist("run_id")) <= 1, param="run_id")
+    rid = request.query_params.get("run_id")
+    require(not who.application or rid, param="run_id")
+    if rid is not None:
+        svc.steering.readable(who, rid, cid)
+    return rid
+
+
+@router.get("/harness/conversations/{cid}/steering")
+async def steering_history(cid: str, request: Request):
+    svc, who = context(request, "conversations:read")
+    rid = history_filter(svc, who, cid, request)
+    routes = json.dumps(sorted(who.policy.allowed_routes))
+    where = """FROM steering_instructions s JOIN runs r ON r.id=s.rid
+        WHERE s.cid=? AND (? IS NULL OR s.rid=?)
+        AND json_extract(r.data,'$.model') IN (SELECT value FROM json_each(?))"""
+    args = (cid, rid, rid, routes)
+    after = request.query_params.get("after")
+    offset = 0
+    if after:
+        cursor = svc.db.sql("SELECT s.received_seq " + where + " AND s.id=?", *args, after).fetchone()
+        require(cursor, 400, "unknown_cursor", "Refresh this listing.")
+        offset = cursor[0]
+    rows = svc.db.sql(
+        "SELECT s.* " + where + " AND s.received_seq>=? ORDER BY s.received_seq LIMIT 102", *args, offset
+    )
+    items, access = [], {}
+    for row in rows:
+        if row["rid"] not in access:
+            access[row["rid"]] = svc.steering.authorized(who, svc.db.run(row["rid"]))
+        item = intervention(row)
+        if not access[row["rid"]]:
+            item.pop("turn_id")
+        items.append(item)
+    return listing(items, request)
 
 
 @router.get("/harness/runs/{rid}/recovery")
@@ -351,10 +418,18 @@ async def interact(iid: str, action: str, request: Request):
     )
 
 
+@router.post("/harness/plans/{pid}/reject")
+async def reject_plan(pid: str, request: Request):
+    svc, w = context(request, "plans:approve")
+    return svc.revisions.decide(w, pid, await body(request), key(request), False)
+
+
 @router.post("/harness/plans/{pid}/approve")
 async def approve(pid: str, request: Request):
     svc, w = context(request, "plans:approve")
     data = await body(request)
+    if "interaction_id" in data:
+        return svc.revisions.decide(w, pid, data, key(request), True)
     require(isinstance(data.get("conversation_id"), str) and type(data.get("revision")) is int)
     c = mutable(svc, w, data.get("conversation_id"), request)
     require(c["plans"] and c["plans"][-1]["id"] == pid, 404, "not_found", "Plan not found.")
@@ -387,7 +462,23 @@ async def revoke_grants(cid: str, request: Request):
 async def events(cid: str, request: Request):
     svc, w = context(request, "conversations:read")
     db = svc.db
-    db.conv(cid, w.owner)
+    rid = history_filter(svc, w, cid, request)
+
+    def read(offset):
+        batch = db.events(cid, offset, rid=rid)
+        for event in batch:
+            if w.application and not event["type"].startswith(
+                ("run.", "turn.steering_", "steering.", "activity.", "text.")
+            ):
+                # Keep the stream cursor and public progress without exposing plans or files.
+                event["data"] = {
+                    k: v for k, v in event["data"].items() if k in {"status", "kind", "index", "blocking"}
+                }
+            if event["type"].startswith(("turn.steering_", "steering.")):
+                if not svc.steering.authorized(w, db.run(event["run_id"])):
+                    event["data"].pop("turn_id", None)
+        return batch
+
     cursors = {
         s
         for s in (request.headers.get("last-event-id"), request.query_params.get("after"))
@@ -405,7 +496,7 @@ async def events(cid: str, request: Request):
         "Reload the conversation and outstanding interactions.",
     )
     if request.query_params.get("poll") == "true":
-        return {"data": db.events(cid, start)}
+        return {"data": read(start)}
     subscribers = request.app.state.subscribers
     require(subscribers.get(cid, 0) < svc.cfg.limits.subscribers, 429, "capacity", "Too many subscribers.")
 
@@ -416,11 +507,12 @@ async def events(cid: str, request: Request):
         try:
             while True:
                 try:
-                    svc.auth.current(w.kid)
-                    db.conv(cid, w.owner)
+                    current = svc.auth.current(w.kid)
+                    current.need("conversations:read")
+                    history_filter(svc, current, cid, request)
                 except Fault:
                     return
-                batch = db.events(cid, offset)
+                batch = read(offset)
                 for event in batch:
                     offset = event["id"]
                     yield f"id: {offset}\nevent: {event['type']}\ndata: {encode(event)}\n\n"

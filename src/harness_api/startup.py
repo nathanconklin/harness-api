@@ -92,7 +92,8 @@ async def discover(api):
         any(model["id"] == CODEX for model in models["data"])
         and caps["simulation"] is False
         and any(
-            m["id"] == CODEX and m["available"] and m["transport"] == "codex-cli" for m in caps["models"]
+            m["id"] == CODEX and m["available"] and m["transport"] in {"codex-cli", "codex-app-server"}
+            for m in caps["models"]
         ),
         503,
         "discovery_failed",

@@ -1,6 +1,8 @@
 {
   "harness-api-codex": {
-    "transport": "codex-cli",
+    "transport": "codex-app-server",
+    "environment": "<GENERATED_BY_GUIDED_QUALIFICATION>",
+    "evidence": {"isolation": "unverified", "text": []},
     "profile": "wsl2",
     "version": "0.179.0",
     "executable_sha256": "<SHA256_OF_INSTALLED_EXECUTABLE>",
@@ -15,7 +17,8 @@
       "questions",
       "permissions",
       "isolated_commands",
-      "client_tools"
+      "client_tools",
+      "steering"
     ],
     "models": {
       "<CODEX_MODEL>": [

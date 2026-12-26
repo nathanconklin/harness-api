@@ -25,8 +25,15 @@ async def verified_turns(driver, c, r, cfg):
                 answer.append(event)
                 continue
             yield event
+            if event["type"] == "plan_revision":
+                step.update(r)
+                r.pop("revision_result", None)
+                checks = r["checks"]
             if event["type"] in ("question", "permission", "client_tool"):
                 return
+        if getattr(driver, "scope_pending", False):
+            yield {"type": "text", "text": "The human instruction still needs a goal scope assessment."}
+            return
         evidence = []
         for argv in checks:
             yield {"type": "tool", "kind": "verification", "status": "requested"}

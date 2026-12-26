@@ -52,12 +52,14 @@ def main():
         "questions",
         "files",
         "events",
+        "steering",
         "cancel",
         "pause",
         "resume",
         "run",
         "recovery",
         "approve",
+        "reject",
         "export",
         "archive",
         "inspect",
@@ -71,17 +73,25 @@ def main():
         q.add_argument("id")
         if cmd in ("download", "export", "archive"):
             q.add_argument("--output", required=True)
-        if cmd == "approve":
+        if cmd in ("approve", "reject"):
             q.add_argument("plan")
+            q.add_argument("--interaction", required=cmd == "reject")
+            q.add_argument("--digest", required=cmd == "reject")
+            q.add_argument("--key", required=cmd == "reject")
+        if cmd in ("events", "steering"):
+            q.add_argument("--run-id")
         if cmd == "resume":
             q.add_argument("--side-effects-reconciled", action="store_true")
             q.add_argument("--workspace-digest")
         if cmd == "events":
             q.add_argument("--after", type=int, default=0)
-    for cmd in ("chat", "plan", "goal", "answer", "decide", "attach"):
+    for cmd in ("chat", "plan", "goal", "answer", "decide", "attach", "steer"):
         q = sub.add_parser(cmd)
         q.add_argument("id")
         q.add_argument("input")
+        if cmd == "steer":
+            q.add_argument("--turn", required=True)
+            q.add_argument("--key", required=True)
         if cmd in ("chat", "plan", "goal"):
             q.add_argument("--model")
         if cmd == "attach":
@@ -201,8 +211,19 @@ def main():
             r = api.post("harness/interactions/" + resource + "/ack")
         elif cmd == "revoke-grants":
             r = api.delete(ext + "/grants")
+        elif cmd == "steer":
+            r = api.post(
+                "harness/runs/" + resource + "/steer",
+                json={"message": args.input},
+                headers={"X-Harness-Turn-Id": args.turn, "Idempotency-Key": args.key},
+            )
+        elif cmd == "steering":
+            r = api.get(ext + "/steering", params={"run_id": args.run_id} if args.run_id else {})
         elif cmd == "events":
-            with api.stream("GET", ext + "/events", params={"after": args.after}) as stream:
+            params = {"after": args.after}
+            if args.run_id:
+                params["run_id"] = args.run_id
+            with api.stream("GET", ext + "/events", params=params) as stream:
                 stream.raise_for_status()
                 for line in stream.iter_lines():
                     print(line, flush=True)
@@ -226,13 +247,16 @@ def main():
             r = api.post("harness/runs/" + resource + "/" + cmd, json=payload)
         elif cmd in ("export", "archive"):
             r = api.post(ext + "/" + cmd)
-        elif cmd == "approve":
+        elif cmd in ("approve", "reject"):
             pid, revision = args.plan.split("@")
             valid(pid)
-            r = api.post(
-                "harness/plans/" + pid + "/approve",
-                json=dict(conversation_id=resource, revision=int(revision)),
-            )
+            payload = dict(conversation_id=resource, revision=int(revision))
+            if args.interaction or args.digest or args.key:
+                if not (args.interaction and args.digest and args.key):
+                    p.error("Provide --interaction, --digest and --key together for a revision decision")
+                payload.update(interaction_id=args.interaction, revision_digest=args.digest)
+                api.headers["Idempotency-Key"] = args.key
+            r = api.post("harness/plans/" + pid + "/" + cmd, json=payload)
         elif cmd == "answer":
             r = api.post(
                 "harness/interactions/" + resource + "/answer", json={"answers": json.loads(args.input)}
