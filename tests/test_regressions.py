@@ -229,22 +229,19 @@ def test_rotation_keeps_owner(env, monkeypatch):
 
 
 def test_cross_device_image_recovery(deployment):
-    import asyncio
     import base64
     import struct
 
     from conftest import gateway
 
-    with gateway(deployment) as (api, svc, _, clock):
+    with gateway(deployment) as (api, svc, _, _):
         payload = {"model": "harness-api-codex", "prompt": "fixture", "size": "1024x1024"}
         result = api.post("/v1/images/generations", json=payload, headers={"Idempotency-Key": "image"})
         cid = result.headers["x-harness-conversation-id"]
         pixels = base64.b64decode(result.json()["data"][0]["b64_json"], validate=True)
         assert struct.unpack(">II", pixels[16:24]) == (1024, 1024)
-        clock.value += 1800
-        api.runner.run(svc.sessions.expire(cid, svc.sessions.epoch[cid]))
-        assert cid not in svc.sessions.live
-        api.runner.run(asyncio.sleep(0))
+        assert cid not in svc.sessions.live and cid not in svc.sessions.timers
+        assert svc.db.conv(cid)["shutdown"] == "visual_completed"
     with gateway(deployment) as (api, svc, auth, _):
         other = {**auth[1], "Idempotency-Key": "image"}
         assert api.post("/v1/images/generations", json=payload, headers=other).content == result.content

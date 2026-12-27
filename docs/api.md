@@ -202,11 +202,13 @@ POSTs settle synchronously and return the same status shape as detail. Include a
 
 ### Single-use visual workflows
 
-Use the existing bearer key and verified HTTPS connection. Check `GET /v1/harness/capabilities` for `session_management.visual_once` and `visual_once` on the selected model. Older gateways may ignore an unfamiliar header. Enable this option only on a supporting Harness provider.
+**Codex image generation releases its worker automatically.** Use the existing bearer key and verified HTTPS connection. Every `POST /v1/images/generations` uses visual capacity, including calls through a qualified alias or an existing image conversation. After saving the PNG and response, the gateway closes the worker. Later generations can reuse the conversation and its files on a new worker.
+
+`GET /v1/harness/capabilities` reports `automatic_cleanup_by_default: true` on the image model. Text requests, including image analysis, remain interactive by default. Check the text model's `visual_once` flag before opting a fresh prompt preparation request into automatic cleanup.
 
 1. Send ordinary chat, research, document tasks and other nonvisual text requests exactly as before.
 2. For **Thought (Visual)** prompt preparation, add the header below to the fresh text request, including a fresh correction attempt. Read the text from `choices[0].delta.content` across the stream. Stop on a structured error. Only a completed prompt should reach image generation.
-3. Use that prompt in a separate fresh image request with the same mode and a different idempotency key. Decode the returned `data[0].b64_json`. Leave ARC and all other providers unchanged.
+3. Use that prompt in a separate image request with a different idempotency key. No session header is required. Decode the returned `data[0].b64_json`. Leave ARC and all other providers unchanged.
 
 ```http
 POST /v1/chat/completions HTTP/1.1
@@ -224,15 +226,14 @@ POST /v1/images/generations HTTP/1.1
 Host: localhost:9443
 Authorization: Bearer <existing-key>
 Content-Type: application/json
-X-Harness-Session-Mode: visual-once
 Idempotency-Key: visual-63b284-image
 
 {"model":"harness-api-codex-image","prompt":"A red fox in an autumn forest, soft watercolor.","n":1,"size":"1024x1024","quality":"auto","output_format":"png","stream":false}
 ```
 
-Generate unique keys per operation. The image prompt above illustrates the substitution. The same header also works on `POST /v1/responses` for a new normal text request. Omit `X-Harness-Conversation-Id`, `harness.conversation_id`, `conversation` and `previous_response_id`, even if null. Do not use the header on plan, goal, native run, interaction or tool-result requests. The mode grants no extra model, tool, file or web permissions. Unmarked calls, including images, follow the ordinary session policy.
+Generate unique keys per operation. The image prompt above illustrates the substitution. The explicit `visual-once` header remains valid for fresh image requests and new normal text requests on Chat or Responses. **Only requests with this header require a fresh conversation.** When using it, omit `X-Harness-Conversation-Id`, `harness.conversation_id`, `conversation` and `previous_response_id`, even if null. Do not use the header on plan, goal, native run, interaction or tool-result requests. The mode grants no extra model, tool, file or web permissions.
 
-Accepted marked requests echo `X-Harness-Session-Mode: visual-once`. Save the returned conversation and run IDs for diagnostics. Each stage owns its own conversation. On completion, failure or cancellation the gateway releases the worker and retains existing outputs, history, artifacts and search evidence under their usual retention rules. A disconnect alone does not cancel a run. Pending questions, permission requests and tool calls keep the worker through its idle deadline. Send the usual reply **without** the mode header. It continues the same run and inherits cleanup. Existing process limits and recovery rules still apply.
+Accepted marked requests echo `X-Harness-Session-Mode: visual-once`. Unmarked image requests omit this response header. Save the returned conversation and run IDs for diagnostics. On completion, failure or cancellation the gateway releases the visual worker and retains existing outputs, history, artifacts and search evidence under their usual retention rules. A disconnect alone does not cancel a run. Pending text questions, permission requests and tool calls keep the worker through its idle deadline. Send the usual reply **without** the mode header. It continues the same run and inherits cleanup. Existing process limits and recovery rules still apply.
 
 #### Capacity errors and Retry
 
@@ -263,10 +264,10 @@ The following changes belong in the chatbot project. Select the provider indepen
 | `src/services/image_prompt.py` · `ImagePromptPreparer.prepare` | Pass a keyword-only `visual_once=True` to `stream_payload` for Harness prompt preparation and its correction attempt. Keep the current payload, including the web opt-out. Let the capacity error pass through the prompt error mapping. |
 | `src/services/provider_gateway.py` · `ProviderGateway.stream_payload` | Default the new flag to false. Set the header on this request only when `profile.is_harness and visual_once`. Never put it on a shared client. Check a bounded Harness HTTP error body for the capacity code before generic 429 handling. |
 | `src/services/harness_chat.py` · `harness_stream` | Recognize a capacity frame before the generic stream-interruption exception. Propagate a dedicated error through the gateway. Never turn it into a disconnect, and never generate an image from partial prompt text. |
-| `src/api/openai_images.py` · `OpenAIImageGateway._request` | Set the header on Harness generation POSTs only, next to the idempotency key. Leave discovery GETs unchanged. Check bounded JSON for the capacity code before the generic Harness rate-limit mapping. |
+| `src/api/openai_images.py` · `OpenAIImageGateway._request` | Keep the existing image POST and idempotency key. Automatic cleanup requires no client changes. Preserve the original headers on retries. Check bounded JSON for the capacity code before the generic Harness rate-limit mapping. |
 | `src/services/thought_visual.py` and `src/web/src/thoughtVisual/types.ts` | Carry a stable error code through the saved job and map it to a local message such as “Harness image sessions are busy. Wait for a request to finish, then select Retry.” Keep Retry available. Avoid storing upstream error bodies or credentials. |
 
-Test header presence on both visual stages, correction attempts, mixed providers, unmarked ordinary Harness requests, and absence on all ARC requests. Simulate HTTP 429, an SSE error after HTTP 200, an unrelated rate limit, and a successful Retry. Assert that a failed prompt stage makes zero image calls and that a capacity error never suggests a connection or VPN problem.
+Test marked text preparation and correction attempts, unmarked image generation, mixed providers, ordinary Harness requests and header absence on all ARC requests. Simulate HTTP 429, an SSE error after HTTP 200, an unrelated rate limit, and a successful Retry. Assert that a failed prompt stage makes zero image calls and that a capacity error never suggests a connection or VPN problem.
 
 ## Images and the existing chatbot
 

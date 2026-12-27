@@ -232,7 +232,7 @@ The first opens a separate client for an already running API. Quitting that clie
 
 Both views show running terminals, work in progress, idle time remaining, paused and waiting tasks, recent starts and stops, and a 30-minute activity band. A paused task can outlast its terminal. Select a row to inspect it and confirm permitted controls. The [dashboard guide](docs/dashboard.md) covers device access, keyboard shortcuts and read-only standalone sessions.
 
-The default [session limits](docs/operations.md#session-capacity) allow 20 resident workers and two simultaneous executions. Two slots are reserved for [single-use visual workflows](docs/api.md#single-use-visual-workflows). A chatbot can mark both prompt preparation and image generation with `X-Harness-Session-Mode: visual-once` to release each worker automatically and keep the saved results.
+The default [session limits](docs/operations.md#session-capacity) allow 20 resident workers and two simultaneous executions. Two slots are reserved for [single-use visual workflows](docs/api.md#single-use-visual-workflows). Codex image generation uses these slots automatically and closes its worker after saving the PNG. For a separate text request that prepares the image prompt, add `X-Harness-Session-Mode: visual-once` to release that worker too.
 
 ### Use a real Codex CLI
 

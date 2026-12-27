@@ -548,8 +548,9 @@ async def wait_for_exchange(request, ticket, endpoint):
             continue
         row = db.sql("SELECT data FROM outputs WHERE id=?", ticket["oid"]).fetchone()
         if row:
-            if ticket.get("session_mode"):
-                await svc.sessions.finish_visual(ticket["cid"], ticket["rid"])
+            # Join cleanup for the matching worker even on an unmarked image
+            # request. A replay cannot close a later run in this conversation.
+            await svc.sessions.finish_visual(ticket["cid"], ticket["rid"])
             result = json.loads(row[0])
             if endpoint == "images":
                 data = svc.files.read(svc.files.row(who.owner, result["file_id"], ticket["cid"]))
@@ -560,7 +561,7 @@ async def wait_for_exchange(request, ticket, endpoint):
             yield "result", result
             return
         run = db.run(ticket["rid"], who.owner)
-        if ticket.get("session_mode") and run["status"] in ("failed", "cancelled"):
+        if run["status"] in ("failed", "cancelled"):
             await svc.sessions.finish_visual(ticket["cid"], ticket["rid"])
         if "error" in run:
             raise Fault(**run["error"])

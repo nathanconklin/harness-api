@@ -623,6 +623,17 @@ def main():
         result = request("POST", path, json=body, headers=key)
         cid = result.headers["x-harness-conversation-id"]
         rid = result.headers["x-harness-run-id"]
+        session = "harness/sessions/" + cid
+        status = request("GET", session).json()
+        require(status["model"] == route, "Unexpected session model.")
+        if route == IMAGE:
+            require(
+                status["state"] == "stopped"
+                and status["session_id"] is None
+                and status["session_pool"] == "visual"
+                and status["last_shutdown_reason"] == "visual_completed",
+                "Image worker was not automatically released.",
+            )
         retried = request("POST", path, json=body, headers=key)
         require(
             retried.content == result.content
@@ -630,12 +641,8 @@ def main():
             and retried.headers["x-harness-conversation-id"] == cid,
             "Idempotency failed.",
         )
-        session = "harness/sessions/" + cid
-        status = request("GET", session).json()
-        require(status["model"] == route and status["session_id"], "No matching session.")
-        stopped = request("POST", session + "/stop").json()
-        require(stopped["session_id"] is None, "Worker not stopped.")
         if route == IMAGE:
+            require(request("GET", session).json()["session_id"] is None, "Replay left an image worker.")
             data = result.json()["data"]
             require(len(data) == 1, "Expected one image.")
             img = base64.b64decode(data[0]["b64_json"], validate=True)
@@ -649,6 +656,9 @@ def main():
             require(stored == img, "Downloaded artifact differs from image response.")
             print("Image validated", hashlib.sha256(img).hexdigest())
         else:
+            require(status["session_id"], "No matching session.")
+            stopped = request("POST", session + "/stop").json()
+            require(stopped["session_id"] is None, "Worker not stopped.")
             require(result.json()["status"] == "completed", "First turn incomplete.")
             restored = request("POST", session + "/start").json()
             require(

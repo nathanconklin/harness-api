@@ -91,9 +91,10 @@ def test_image_model_alias_requires_matching_qualification(env):
                 )
                 answer = await sdk.images.generate(**request)
                 assert base64.b64decode(answer.data[0].b64_json).startswith(b"\x89PNG")
+                assert not svc.sessions.live
                 retry = await sdk.images.generate(**request)
                 assert retry.data[0].b64_json == answer.data[0].b64_json
-            assert len(registry.commands) == 2
+            assert registry.starts == registry.stops == len(registry.commands) == 2
             with pytest.raises(openai.BadRequestError):
                 await sdk.responses.create(model=CODEX_DEFAULT_IMAGE, input="test")
             registry.reports.pop(IMAGE)

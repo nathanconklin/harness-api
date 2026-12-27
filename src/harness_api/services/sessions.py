@@ -296,7 +296,10 @@ class Sessions:
     async def start_locked(self, who, cid, r):
         self.db.verify_checkpoint(cid)
         signature = self.signature(r)
-        visual_run = r["id"] if r.get("session_mode") == "visual-once" else None
+        # Image generation owns its worker even for a bound conversation. A
+        # manual session start has no run ID and uses ordinary capacity.
+        visual = r["mode"] == "image" or r.get("session_mode") == "visual-once"
+        visual_run = r.get("id") if visual else None
         current = self.live.get(cid)
         if current and (
             cid in self.expiring
@@ -399,7 +402,8 @@ class Sessions:
             status = self.db.run(rid)["status"]
             if status in ("completed", "failed", "cancelled"):
                 try:
-                    await self.stop_locked(cid, "visual_" + status)
+                    # Another image may already be queued in this conversation.
+                    await self.stop_locked(cid, "visual_" + status, keep_deadline=self.protected(cid))
                 except Exception:
                     # The completed output is already durable. Do not turn a close
                     # failure into a failed image request or a second generation.

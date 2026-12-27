@@ -85,7 +85,7 @@ For [steering](steering.md) use an enrolled device with execution, steering, pla
 python scripts/verify-live.py --profile wsl2 --model harness-api-codex --live --steering
 ```
 
-For the [image-only qualification](operations.md#qualify-image-generation), stop the app first. Start it normally after approval. You can substitute `--model gpt-image-2` in the image smoke test to exercise the verified alias. Use a device credential with session control and file download permissions for this test. The application key can generate images but cannot perform the separate session and artifact checks.
+For the [image-only qualification](operations.md#qualify-image-generation), stop the app first. Start it normally after approval. You can substitute `--model gpt-image-2` in the image smoke test to exercise the verified alias. The test sends an image request without a session header, checks for automatic shutdown before replay, then verifies the stored PNG matches the response. Use a device credential with conversation and file read access for these checks. The application key can generate images but cannot perform the separate session and artifact checks.
 
 To test a real project, use distinct same-owner keys. Configure a second [named client profile](api.md#connection-profiles-and-bookmarks) with approval and file permissions. This check creates retained conversations, sends additional prompts, stops the first worker, displays the plan and waits for explicit review. Only approve appropriate read-only verification commands. It verifies the resulting file independently and compares its digest after portable import.
 

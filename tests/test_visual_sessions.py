@@ -87,6 +87,7 @@ def test_full_chatbot_workflow(env, monkeypatch, count):
         max_concurrent_runs=2,
     )
     assert all(m["visual_once"] for m in caps["models"])
+    assert [m["id"] for m in caps["models"] if m["automatic_cleanup_by_default"]] == [IMAGE]
     for _ in range(count):
         assert chat(api, headers=app).is_success
     workers = svc.sessions.live.copy()
@@ -104,7 +105,10 @@ def test_full_chatbot_workflow(env, monkeypatch, count):
             assert len(svc.db.conv(result.headers[CID])["history"]) == 2
         else:
             assert base64.b64decode(result.json()["data"][0]["b64_json"]).startswith(b"\x89PNG")
-    assert svc.router.registry.starts == count + 2 and svc.router.registry.stops == 2
+    legacy = api.post(IMAGES, json=PNG, headers=app)
+    assert legacy.is_success and MODE not in legacy.headers
+    assert svc.sessions.live == workers
+    assert svc.router.registry.starts == count + 3 and svc.router.registry.stops == 3
 
 
 def test_reservation_and_protected_waits(env):
@@ -123,6 +127,7 @@ def test_reservation_and_protected_waits(env):
     assert (cap["reserved_used"], cap["occupied"], cap["available"]) == (2, 20, 0)
     capacity_error(chat(api, headers=VISUAL, stream=True), "visual")
     capacity_error(api.post(IMAGES, json=PNG, headers=VISUAL), "visual")
+    capacity_error(api.post(IMAGES, json=PNG), "visual")
     clock.value += 1800
     for cid in set(svc.sessions.live) - held:
         api.runner.run(svc.sessions.expire(cid, svc.sessions.epoch[cid]))
@@ -211,10 +216,19 @@ def test_header_validation_and_unmarked_image(env):
     assert request(api, headers=VISUAL | {CID: "conv_other"}).status_code == 400
     assert api.post(CONV + "conv_x/runs", json={"input": "Hello"}, headers=VISUAL).status_code == 400
     assert api.get("/v1/models", headers=VISUAL).status_code == 400
-    normal = api.post(IMAGES, json=PNG)
-    assert MODE not in normal.headers and svc.sessions.live[normal.headers[CID]].pool == "ordinary"
+    normal = api.post(IMAGES, json={"prompt": "A fox."})
+    assert normal.is_success and MODE not in normal.headers
+    cid = normal.headers[CID]
+    session = api.get(SESSIONS + cid).json()
+    assert session["session_pool"] == "visual" and session["state"] == "stopped"
+    assert session["session_id"] is session["idle_deadline_at"] is None
+    assert session["last_shutdown_reason"] == "visual_completed"
+    assert api.get(DASH).json()["data"][0]["status"] == "stopped"
+    assert api.post(IMAGES, headers=VISUAL | {CID: cid}, json=PNG).status_code == 400
     svc.cfg.key_policies["personal"].allowed_routes.remove(IMAGE)
     assert api.post(IMAGES, json=PNG, headers=VISUAL).status_code == 403
+    assert api.post(IMAGES, json=PNG).status_code == 403
+    assert svc.router.registry.starts == svc.router.registry.stops == 1
 
 
 def test_exact_refusal_exemption_from_daily_images(env):
@@ -222,7 +236,7 @@ def test_exact_refusal_exemption_from_daily_images(env):
     limit(svc, 1)
     svc.cfg.key_policies["personal"].max_daily_images = 1
     hold = request(api, "[ask]")
-    refused = VISUAL | {"Idempotency-Key": "refused"}
+    refused = {"Idempotency-Key": "refused"}
     result = api.post(IMAGES, json=PNG, headers=refused)
     capacity_error(result, "visual")
     assert not svc.db.sql("SELECT 1 FROM dispatch WHERE rid=?", result.headers[RID]).fetchone()
@@ -284,6 +298,105 @@ def test_image_replay_after_restart(deployment):
         assert api.get(CONV + first.headers[CID] + "/files").json()["data"]
 
 
+def observe_transition(svc, monkeypatch, expected):
+    reached = asyncio.Event()
+    original = svc.transition
+
+    def transition(run, status):
+        original(run, status)
+        if status == expected:
+            reached.set()
+
+    monkeypatch.setattr(svc, "transition", transition)
+    return reached
+
+
+def test_bound_images_queue_and_replay_cannot_close_next_worker(env, monkeypatch):
+    api, svc, _, _ = env
+    original = Mock.exchange
+    entered = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+
+    async def hold(driver, c, r):
+        index = int(r["prompt"])
+        entered[index].set()
+        await release[index].wait()
+        async for event in original(driver, c, r):
+            yield event
+
+    monkeypatch.setattr(Mock, "exchange", hold)
+
+    async def run():
+        def first_request():
+            return api.client.post(IMAGES, json=dict(PNG, prompt="0"), headers={"Idempotency-Key": "first"})
+
+        first = asyncio.create_task(first_request())
+        await entered[0].wait()
+        cid, first_lease = next(iter(svc.sessions.live.items()))
+        queued = observe_transition(svc, monkeypatch, "queued")
+        second = asyncio.create_task(
+            api.client.post(IMAGES, json=dict(PNG, prompt="1"), headers={CID: cid})
+        )
+        await queued.wait()
+        assert len(svc.db.pending(cid)) == 2 and not entered[1].is_set()
+        release[0].set()
+        result = await first
+        await entered[1].wait()
+        second_lease = svc.sessions.live[cid]
+        assert second_lease is not first_lease and svc.router.registry.stops == 1
+        assert cid in svc.sessions.timers and second_lease.pool == "visual"
+        assert (await first_request()).content == result.content
+        assert svc.sessions.live[cid] is second_lease and second_lease.driver.healthy
+        release[1].set()
+        following = await second
+        assert following.is_success and following.headers[CID] == result.headers[CID]
+        assert following.headers[RID] != result.headers[RID]
+        assert not svc.sessions.live and not svc.sessions.timers
+        assert len(svc.router.registry.commands) == svc.router.registry.stops == 2
+
+    api.runner.run(asyncio.wait_for(run(), 4))
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_image_cleanup_after_disconnect(env, monkeypatch, cancel):
+    api, svc, _, _ = env
+    running = observe_transition(svc, monkeypatch, "running")
+
+    async def run():
+        client = asyncio.create_task(api.client.post(IMAGES, json=dict(PNG, prompt="[hold]")))
+        await running.wait()
+        cid, lease = next(iter(svc.sessions.live.items()))
+        rid = lease.visual_run
+        task = svc.tasks[cid]
+        client.cancel()
+        await asyncio.gather(client, return_exceptions=True)
+        assert svc.db.run(rid)["status"] == "running" and lease.state == "busy"
+        if cancel:
+            assert (await api.client.post(RUN + rid + "/cancel")).is_success
+        else:
+            svc.router.registry.hold.set()
+        await task
+        assert svc.db.conv(cid)["shutdown"] == ("visual_cancelled" if cancel else "visual_completed")
+        assert len(svc.db.run(rid)["artifacts"]) == (0 if cancel else 1)
+        assert not svc.sessions.live and svc.router.registry.stops == 1
+
+    api.runner.run(asyncio.wait_for(run(), 3))
+
+
+def test_failed_image_releases_worker(env, monkeypatch):
+    api, svc, _, _ = env
+
+    async def reject(*args):
+        raise Fault(400, "fixture", "Generation refused.")
+        yield
+
+    monkeypatch.setattr(Mock, "exchange", reject)
+    response = api.post(IMAGES, json=PNG)
+    assert response.status_code == 400
+    assert svc.db.conv(response.headers[CID])["shutdown"] == "visual_failed"
+    assert not svc.sessions.live and svc.router.registry.stops == 1
+
+
 def test_dashboard_capacity_scope_and_memory(env, tmp_path):
     api, svc, keys, _ = env
     first = request(api, "[ask]", VISUAL)
@@ -319,7 +432,7 @@ def test_fifty_workflows_retain_only_interactive_workers(env):
         if n % 5 == 0:
             assert request(api, conversation=cid).is_success
         assert chat(api, prompt=f"prompt {n}", headers=VISUAL, stream=True).is_success
-        assert api.post(IMAGES, json=PNG, headers=VISUAL).is_success
+        assert api.post(IMAGES, json=PNG).is_success
         assert svc.sessions.live == {cid: lease}
         assert set(svc.sessions.timers) == {cid}
         assert set(svc.sessions.epoch) == {cid}
@@ -328,7 +441,8 @@ def test_fifty_workflows_retain_only_interactive_workers(env):
     assert svc.db.sql("select count(*) from files where purpose='assistants_output'").fetchone()[0] == 50
 
 
-def test_two_simultaneous_visual_workers_at_ordinary_limit(env, monkeypatch):
+@pytest.mark.parametrize("endpoint,body,headers", [(RESP, {"input": "hello"}, VISUAL), (IMAGES, PNG, {})])
+def test_two_simultaneous_visual_workers_at_ordinary_limit(env, monkeypatch, endpoint, body, headers):
     api, svc, _, _ = env
     for _ in range(18):
         assert request(api).is_success
@@ -356,8 +470,7 @@ def test_two_simultaneous_visual_workers_at_ordinary_limit(env, monkeypatch):
 
     async def run():
         tasks = [
-            asyncio.create_task(api.client.post(RESP, json={"input": "hello"}, headers=VISUAL))
-            for _ in range(3)
+            asyncio.create_task(api.client.post(endpoint, json=body, headers=headers)) for _ in range(3)
         ]
         await entered.wait()
         await asyncio.sleep(0)
@@ -498,7 +611,8 @@ def test_cancel_visual_during_startup(env, monkeypatch):
     api.runner.run(asyncio.wait_for(run(), 3))
 
 
-def test_visual_failures_and_uncertain_image(env, monkeypatch):
+@pytest.mark.parametrize("headers", [VISUAL, {}])
+def test_visual_failures_and_uncertain_image(env, monkeypatch, headers):
     api, svc, _, _ = env
     with monkeypatch.context() as m:
 
@@ -508,7 +622,7 @@ def test_visual_failures_and_uncertain_image(env, monkeypatch):
         m.setattr(Mock, "start", fail)
         result = request(api, headers=VISUAL)
         assert result.status_code == 400 and not svc.sessions.live
-    failed = api.post(IMAGES, json=dict(PNG, prompt="[crash]"), headers=VISUAL)
+    failed = api.post(IMAGES, json=dict(PNG, prompt="[crash]"), headers=headers)
     assert failed.status_code == 502 and not svc.sessions.live
     rid = failed.headers[RID]
     assert svc.db.run(rid)["uncertain"]
@@ -516,7 +630,8 @@ def test_visual_failures_and_uncertain_image(env, monkeypatch):
     assert len(svc.router.registry.commands) == 1
 
 
-def test_visual_wait_for_close_and_duplicate(env, monkeypatch):
+@pytest.mark.parametrize("headers", [VISUAL, {}])
+def test_visual_wait_for_close_and_duplicate(env, monkeypatch, headers):
     api, svc, _, _ = env
     started, release = asyncio.Event(), asyncio.Event()
     close = Mock.close
@@ -531,7 +646,7 @@ def test_visual_wait_for_close_and_duplicate(env, monkeypatch):
     async def run():
         def submit():
             return asyncio.create_task(
-                api.client.post(IMAGES, json=PNG, headers=VISUAL | {"Idempotency-Key": "once"})
+                api.client.post(IMAGES, json=PNG, headers=headers | {"Idempotency-Key": "once"})
             )
 
         first = submit()
@@ -548,10 +663,11 @@ def test_visual_wait_for_close_and_duplicate(env, monkeypatch):
     api.runner.run(asyncio.wait_for(run(), 3))
 
 
-def test_close_failure_keeps_slot_but_preserves_output(env, monkeypatch):
+@pytest.mark.parametrize("mode", [VISUAL, {}])
+def test_close_failure_keeps_slot_but_preserves_output(env, monkeypatch, mode):
     api, svc, _, _ = env
     limit(svc, 1)
-    headers = VISUAL | {"Idempotency-Key": "release"}
+    headers = mode | {"Idempotency-Key": "release"}
 
     async def fail(_):
         raise OSError("close failed")

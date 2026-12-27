@@ -236,7 +236,7 @@ isolation:
   memory_mib: 4096
 ```
 
-These are the defaults. At most 18 ordinary workers can be resident. [Marked visual requests](api.md#single-use-visual-workflows) can occupy the two reserved slots and borrow any free ordinary slots. Every call still observes the shared execution limit, key permissions, rate and image budgets. There is no priority queue or guarantee of immediate execution. Any key authorized for the requested model can claim a visual slot. The API cannot verify the purpose of a text prompt.
+These are the defaults. At most 18 ordinary workers can be resident. All Codex image generations and [explicitly marked text requests](api.md#single-use-visual-workflows) can occupy the two reserved visual slots and borrow free ordinary slots. Image generation closes its worker after saving the result, including in an existing image conversation. Manually starting a session without a run uses ordinary capacity. Every call still observes the shared execution limit, key permissions, rate and image budgets. There is no priority queue or guarantee of immediate execution. Any key authorized for the requested model can claim a visual slot. The API cannot verify the purpose of a text prompt.
 
 Use an integer reservation from zero through `sessions - 1`. Zero disables the reservation and keeps automatic cleanup available. If omitted, the reservation defaults to two for a total of 20 and zero for other totals, preserving custom installations such as four sessions. To restore the previous capacity, set `sessions: 4` and `reserved_visual_sessions: 0` together and restart.
 

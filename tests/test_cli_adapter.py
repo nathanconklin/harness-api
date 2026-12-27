@@ -254,6 +254,7 @@ def test_unconfirmed_resume_never_retries_input(env, controllers, monkeypatch, b
 
 def test_cli_image_path(env, controllers):
     api, svc, h, t = env
+    svc.router.registry.reports[IMAGE]["features"] = ["image", "resume"]
     res = api.post("/v1/images/generations", json={"prompt": "sample", "model": IMAGE, "size": "1024x1024"})
     assert res.is_success, res.text
     assert base64.b64decode(res.json()["data"][0]["b64_json"]) == fixture_png()
@@ -261,6 +262,17 @@ def test_cli_image_path(env, controllers):
     assert 'features.code_mode.direct_only_tool_namespaces=["image_gen"]' in controllers[0].argv
     assert "image_gen.imagegen" in controllers[0].lines[0]
     assert not controllers[0].mcp_tools
+    assert controllers[0].process.returncode == 0 and not svc.sessions.live
+    cid = res.headers["x-harness-conversation-id"]
+    second = api.post(
+        "/v1/images/generations",
+        json={"prompt": "another", "model": IMAGE, "harness": {"conversation_id": cid}},
+    )
+    assert second.is_success and second.headers["x-harness-conversation-id"] == cid
+    assert second.headers["x-harness-run-id"] != res.headers["x-harness-run-id"]
+    assert controllers[1].argv[-2:] == ["resume", controllers[0].session]
+    assert controllers[1].process.returncode == 0 and not svc.sessions.live
+    assert svc.db.sql("SELECT count(*) FROM files WHERE cid=?", cid).fetchone()[0] == 2
 
 
 def test_deferred_image_identity_rejects_existing_directory(env, controllers, monkeypatch):

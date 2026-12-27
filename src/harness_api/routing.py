@@ -99,6 +99,7 @@ class Router:
                     transport=self.registry.reports[route].get("transport", "fixture"),
                     available=True,
                     visual_once=executable and route in (CODEX, IMAGE),
+                    automatic_cleanup_by_default=image,
                     endpoints=["images.generations"] if image else ["chat.completions", "responses"],
                     default_model=h.image_orchestrator if image else h.default_model,
                     default_effort="provider_default" if image else h.default_reasoning_effort,
