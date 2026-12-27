@@ -221,3 +221,114 @@ harness-admin --config '/private/recovery.yaml' restore '/secure/archive.enc' --
 The recovery configuration must point to a new, absent data root. The encrypted backup contains a SQLite snapshot, staging and conversation files, schema and application versions, a configuration digest and file checksums. Store your configuration, provider login and verifier separately. Restore checks authenticated encryption, member hashes for format 2, SQLite integrity and foreign keys before publication. Older encrypted archives remain readable. Restore revokes keys, clears grants and plan approvals and drops active native bindings. Issue fresh device keys, verify the provider login and review outstanding work before resuming. A portable conversation ZIP is unencrypted. Protect it in transit and at rest.
 
 After a restart the service loads durable records without dispatching commands. Inspect interrupted runs, compare changed files and reconcile uncertain external effects before resuming. If storage is blocked, preserve the original and restore a known good backup. Do not remove the supervisor lock to bypass a running instance.
+
+## Session capacity
+
+To upgrade an existing installation, wait for active work and interactions to settle, stop the owning terminal, then merge these settings into the existing sections of `~/.local/share/harness-api/harness.yaml`. Keep all other settings. Start normally and check the [dashboard](dashboard.md#read-the-display).
+
+```yaml
+session_idle_timeout_seconds: 1800
+limits:
+  sessions: 20
+  reserved_visual_sessions: 2
+  concurrent: 2
+isolation:
+  memory_mib: 4096
+```
+
+These are the defaults. At most 18 ordinary workers can be resident. [Marked visual requests](api.md#single-use-visual-workflows) can occupy the two reserved slots and borrow any free ordinary slots. Every call still observes the shared execution limit, key permissions, rate and image budgets. There is no priority queue or guarantee of immediate execution. Any key authorized for the requested model can claim a visual slot. The API cannot verify the purpose of a text prompt.
+
+Use an integer reservation from zero through `sessions - 1`. Zero disables the reservation and keeps automatic cleanup available. If omitted, the reservation defaults to two for a total of 20 and zero for other totals, preserving custom installations such as four sessions. To restore the previous capacity, set `sessions: 4` and `reserved_visual_sessions: 0` together and restart.
+
+**Allocation.** Reuse a compatible worker for the same conversation. For a new worker, use free capacity first. Stopped conversations occupy no slots. When capacity for the request is full, checkpoint and stop the oldest eligible idle ordinary worker, ordered by when it became idle. Reclamation requires the same owner, the same application or personal access boundary and a route authorized for the requester. It skips locked, unhealthy or recovery-blocked workers and unfinished runs, including paused work, questions, permissions and pending tool calls. The saved conversation can resume on a new worker. A failed close keeps its slot charged until a controlled stop succeeds.
+
+**Memory.** Each worker can consume up to 4,096 MiB. The gateway does not reserve the combined 80 GiB up front. Actual use depends on model tools and workspaces. Check the host's available memory and the dashboard's measured worker usage before filling all slots. Reduce the session count if necessary. Lowering execution concurrency alone leaves idle workers resident.
+
+## Qualify native web search
+
+Installations without a search policy and the unapproved template keep search disabled. No new search test runs at startup. Updating the pinned controller requires ordinary guided isolation and Codex qualification followed by separate search qualification. Back up the stopped installation before upgrading. SQLite schema 6 adds expiring result records to the query and URL details in schema 5. The upgrade preserves existing event IDs and history. Older binaries require a compatible pre-upgrade backup.
+
+1. Review the [disclosure and isolation rules](isolation.md) before enabling research. Search can disclose query text, including material derived from documents, and consume provider quota. Use the existing WSL 2 Codex App Server 0.179.0 route. The interactive terminal, images and legacy driver remain disabled.
+2. Complete ordinary launcher qualification and stop the first dashboard with Q. Confirm that the app is stopped.
+3. In the installation's private `harness.yaml`, replace the entire `web_search` mapping with the desired configuration. Omitting the section on upgrade preserves the disabled policy. Version 1 defaults to native live automatic search when authorized. WSL search also requires the reviewed `codex-code-mode-host` shipped alongside the qualified native Codex executable. Verify its origin and permissions, then run `sha256sum /path/to/reviewed/bin/codex-code-mode-host`. Replace the placeholder below with the 64 lowercase hexadecimal digits. A missing pin or changed helper prevents search qualification.
+
+```yaml
+web_search:
+  version: 1
+  execution: native
+  mode: live
+  usage: auto
+  code_mode_host_sha256: "<reviewed SHA-256>"
+  allowed_modes: [disabled, live]
+  allowed_run_modes: [normal, plan, goal]
+  retain_queries: true
+  application_query_details: true
+  application_source_details: true
+  detail_retention_days: 30
+```
+
+This example opts into 30-day search details. Grant `search:queries:read` to the personal device policy for observed terms and `search:sources:read` for returned sources and inline events. Leave global event and conversation retention unchanged. The shared application can access its own runs only. Both application grants default to false. Set either to false independently to withdraw that access. Source access for the application requires finite `detail_retention_days`. Omit all four detail settings to leave collection off. Apply changes with a controlled restart.
+
+For a cached-only installation use the following mapping.
+
+```yaml
+web_search:
+  version: 1
+  mode: cached
+  code_mode_host_sha256: "<reviewed SHA-256>"
+  allowed_modes: [disabled, cached]
+  allowed_run_modes: [normal, plan]
+```
+
+4. Add `search:live` and/or `search:cached` to the existing scopes of selected enrolled key policies. Preserve all existing scopes and route restrictions. Optionally narrow individual owners with `owner_modes: {owner_id: [disabled]}` inside the search mapping, using the actual owner ID. The application key inherits only the authorized default mode and supports the [existing chatbot](api.md#chatbot-compatibility) without rotation. An enrolled chatbot key defaults to disabled for plain requests. An enrolled key needs `search:sources:read` to inspect or export expanded source relationships.
+5. Independently establish the current stable Python release and date from the public release page. Keep the expected values out of the research prompt. The opt-in command checks one model, effort and source mode at a time. A single run mode authorizes **two provider-backed turns** in isolated disposable workspaces, including a disabled control. Use `--run-mode all` for four turns. The three modes share one disabled control under the same binary, configuration and relay. Each live worker must separately pass its checks. The batch stops on failure and saves no partial qualifications. Limit the initial experiment to 12 turns and 30 minutes in total. Stop on a failure. Provider-internal retrieval counts and charges are outside this turn limit.
+
+```bash
+# Replace the variables with independently checked values before authorizing live use.
+./scripts/qualify-search.sh --live --mode live --run-mode normal \
+  --expected-version "$PYTHON_RELEASE" --expected-date "$RELEASE_DATE"
+
+# Separate cached qualification, only where authorized
+./scripts/qualify-search.sh --live --mode cached --run-mode normal \
+  --expected-version 3.13.0 --expected-date 2024-10-07
+```
+
+Use `--model` and `--effort` for overrides, including the chatbot's configured effort. Repeat with `--run-mode plan` or `--run-mode goal` as needed. Goal qualification checks scope assessment and independent workspace verification. Each test checks a constrained worker receipt, structured action lifecycle and an independently supplied release date and primary link. It cannot prove that every later answer used the provider's index. It saves sanitized evidence next to the private base qualification file in `web-search-v1.json`. Repeating a test invalidates the prior entry before attempting the new test. Keep this file private. Changed binary, controller, environment or relay identities invalidate the corresponding capability.
+
+The probe asks for a separate page action and measures result arrays, usable entries and public control matches. It qualifies structured results and search retrieval only for matched search actions with usable Python.org entries. Titles and excerpts each require observations. Missing optional fields leave otherwise qualified search available. The pinned adapter cannot verify individual page reads or extraction. Inspect `evidence` per run mode in the report and in `harness-admin doctor`. Reports contain counts and flags only for these observations.
+
+If the live check reports zero native starts, leave search disabled. Check the pinned controller, companion executable and model. The provider rejects exposing the reserved `web` namespace directly. See [Codex isolation](isolation.md) for the code mode path. After a controller change, run full guided qualification with `./start.sh --qualify` in WSL and review the new hash and test results before trusting it. Account for the separate provider budget including any image checks. The resume test reopens the disposable text probe's thread on a fresh worker and checks recall for each effort. Never copy a previous report to a changed launcher. Missing release facts or a missing primary link also fail qualification even when native actions were observed.
+
+6. Inspect `harness-admin doctor` using the installed runtime. Restart normally and check [capabilities and one-request examples](api.md#web-research). The separate public API check below spends two more turns and retains its test conversation. It uses an enrolled client with run, conversation and session access. Account for these turns in the budget.
+
+```bash
+python scripts/verify-live.py --live --profile wsl2 --model harness-api-codex \
+  --search live --expected-version "$PYTHON_RELEASE" --expected-date "$RELEASE_DATE"
+```
+
+For an application-key installation with query access, use the same command with `--application-key` and the existing application credential in the configured HTTPS client environment. This **replaces** the two-turn device check with four turns in a single conversation. It checks explicit live search, streaming `server:websearch`, the five-tool research request, and explicit disablement. It checks query replay without printing search terms. The application cannot stop sessions. Its final disabled worker uses ordinary idle expiry. Three separate run-mode qualifications, one normal startup and the four-turn application check spend eleven turns. Batch qualification brings the total to nine. Include failed attempts in the limit and reserve one turn for restoring service.
+
+To check [inline evidence](api.md#evidence-and-reconnect), use `--application-key --evidence` with both application grants enabled. This version spends **five turns total**. It adds a three-announcement quantum computing comparison and checks the Chat stream against native replay and paginated sources. It requires actual results across the checks if the model advertises them. The script retains the conversation and prints counts without printing source contents.
+
+The test checks observed search activity, a dated source and same-conversation disablement on a fresh worker. Missing required evidence fails the check. No secondary provider is selected. If a mode fails, use disabled search until the issue is corrected or independently qualify and explicitly select another mode.
+
+### Privacy, retention and emergency disablement
+
+Answer text, replayed text events and exported conversation history preserve functional links, including query strings and fragments. By default, research metadata keeps only the base URL. An explicit `detail_retention_days` also saves safe URL targets on expiring event records. The search-enabled answer filter recognizes common tokens, passwords and signed URLs, including encoded parameter names. Detection is best-effort. Keep private links and credentials out of prompts. Structured JSON and search-disabled answers retain their existing behavior. Earlier truncated links cannot be reconstructed from the stored base URL.
+
+Query collection defaults to off. Enabling `retain_queries` requires a finite `web_search.detail_retention_days` or global `event_retention_days`. The shorter applicable limit wins. Only enrolled keys with `search:queries:read` and the explicitly opted-in application on its own runs receive observed terms. Expired fields disappear immediately on read. Startup and periodic cleanup delete the separate detail records. Shortening retention applies on restart and extending it cannot revive expired details. Disabling collection clears retained terms at startup. Event IDs, answer text and conversation retention are independent.
+
+With `detail_retention_days` enabled, the gateway stores native result URLs, titles, positions, short excerpts, references and requested page targets in `search_result_details` until the earlier detail or event limit. Expiry preserves event ordering and confirmation counts. Removing the detail limit disables result storage and clears these records on restart. Event or conversation deletion also removes the corresponding details.
+
+The gateway excludes detail records from portable exports, public event rows and dashboard metadata. Answers, native session files and encrypted backups may independently contain research terms and source material. Apply an appropriate backup rotation policy. The gateway omits raw provider results and full pages. It limits normalized evidence to a 1 MiB accounting budget per run and up to 100 structured results per action. Exports with source access use portable format 4. Imported research is historical and grants no search authority.
+
+To revoke access immediately, stop the owning terminal, wait for worker shutdown, replace the mapping below and restart. Editing YAML alone has no effect on a running supervisor. Device revocation is rechecked during execution. Provider actions already sent cannot be withdrawn.
+
+```yaml
+web_search:
+  version: 1
+  mode: disabled
+  allowed_modes: [disabled]
+```
+
+Confirm that explicit live requests return 403 and that ordinary inference reports disabled mode. Never add provider hosts or relax project network isolation to resolve qualification failures. Worker changes can increase first-output latency. Check the session events, search status, source availability, bytes and latency separately. The offline overhead comparison runs with `python -m pytest -s tests/test_search_performance.py`.

@@ -440,6 +440,8 @@ def test_worker_and_controller_require_a_user_namespace(tmp_path, monkeypatch):
     assert len(commands) == 2
     config = mounted["/private/codex/config.toml"]
     assert config["features"]["shell_tool"] is False
+    assert config["web_search"] == "disabled"
+    assert mounted["/etc/codex/requirements.toml"]["allowed_web_search_modes"] == []
     server = config["mcp_servers"]["harness"]
     assert server["enabled_tools"] == policy["mcp_tools"]
     assert server["tools"] == {"harness_progress": {"approval_mode": "approve"}}
@@ -449,6 +451,60 @@ def test_worker_and_controller_require_a_user_namespace(tmp_path, monkeypatch):
         assert {"--unshare-all", "--unshare-user", "--disable-userns"} <= set(options)
         assert "--share-net" not in options
         assert options[options.index("--cap-drop") + 1] == "ALL"
+    helper = tmp_path / "codex-code-mode-host"
+    helper.write_bytes(b"fixture")
+    helper.chmod(0o700)
+    pin = hashlib.sha256(helper.read_bytes()).hexdigest()
+    binary = str(tmp_path / "codex")
+    for run in ("normal", "plan", "goal"):
+        for mode in ("live", "cached", "disabled"):
+            for tools in (policy["mcp_tools"], []):
+                launch(
+                    dict(policy, mode=run, web_search=mode, mcp_tools=tools, code_mode_host_sha256=pin),
+                    binary,
+                    ["app-server", "--listen", "stdio://"],
+                )
+                cfg = mounted["/private/codex/config.toml"]
+                assert cfg["web_search"] == mode
+                assert cfg["features"]["shell_tool"] is False
+                expected = ["mcp__harness"] if tools else []
+                direct = cfg["features"].get("code_mode", {}).get("direct_only_tool_namespaces", [])
+                assert direct == expected
+                assert cfg.get("mcp_servers", {}).get("harness", {}).get("enabled_tools", []) == tools
+                allowed = mounted["/etc/codex/requirements.toml"]["allowed_web_search_modes"]
+                assert allowed == ([] if mode == "disabled" else [mode])
+                assert "--share-net" not in commands[-1]
+                if mode == "disabled":
+                    assert not any("code-mode-host" in value for value in commands[-1])
+                else:
+                    index = commands[-1].index(str(helper))
+                    assert commands[-1][index - 1 : index + 2] == [
+                        "--ro-bind",
+                        str(helper),
+                        "/bin/codex-code-mode-host",
+                    ]
+                    assert pin in commands[-1]
+                assert not any("codex-exec-server" in value for value in commands[-1])
+    for wrong in (None, "1" * 64):
+        with pytest.raises(ValueError):
+            launch(
+                dict(policy, web_search="live", code_mode_host_sha256=wrong),
+                binary,
+                ["app-server", "--listen", "stdio://"],
+            )
+    helper.chmod(0o722)
+    with pytest.raises(ValueError):
+        launch(
+            dict(policy, web_search="live", code_mode_host_sha256=pin),
+            binary,
+            ["app-server", "--listen", "stdio://"],
+        )
+    prefix = ["--no-daemon", "--no-alt-screen", "--sandbox", "read-only", "--ask-for-approval", "never"]
+    for extra in (["--search"], ["-c", 'web_search="live"'], ["--profile", "other"]):
+        with pytest.raises(SystemExit):
+            launch(policy, "/bin/codex", prefix + extra)
+    with pytest.raises(SystemExit):
+        launch(dict(policy, web_search="live"), "/bin/codex", prefix)
 
 
 def test_sandbox_diagnostics_explain_known_failures_without_echoing_output():
@@ -534,6 +590,16 @@ def test_probe_is_explicit_and_never_advertises_a_route(env, monkeypatch):
     monkeypatch.setattr("harness_api.adapters.probe.CodexCLI", ProbeDriver)
     result = api.runner.run(probe(cfg, args))
     assert result["native_resume"] and result["turns"] == 3 and result["progress"]
+
+    async def no_resume(self, c, r):
+        return "reconstructed" if c.get("native") else "started"
+
+    monkeypatch.setattr(ProbeDriver, "start", no_resume)
+    with pytest.raises(Fault, match="resume was not confirmed"):
+        api.runner.run(probe(cfg, args))
+    args.optional_resume = True
+    result = api.runner.run(probe(cfg, args))
+    assert result["turns"] == 2 and not result["native_resume"]
     assert not Registry(cfg).reports and not list(cfg.runtime_root.rglob("probe.txt"))
 
 

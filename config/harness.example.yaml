@@ -11,6 +11,23 @@ event_retention_days: null
 conversation_retention_days: null
 log_level: INFO
 goal_checks: []
+# Unconfigured upgrades and this unapproved template keep search off.
+# After authorization, web_search: {version: 1} selects native live automatic
+# search. Qualify each combination and grant device scopes separately.
+web_search:
+  version: 1
+  execution: native
+  mode: disabled
+  usage: auto
+  allowed_modes: [disabled]
+  allowed_run_modes: [normal, plan, goal]
+  # For native search, pin the reviewed codex-code-mode-host beside codex.
+  code_mode_host_sha256: null
+  retain_queries: false
+  application_query_details: false
+  # Scope the shared application to evidence from its own runs. Requires finite detail retention.
+  application_source_details: false
+  detail_retention_days: null
 server:
   bind: 127.0.0.1
   port: 9443
@@ -57,7 +74,9 @@ limits:
   image: 540
   tool: 300
   concurrent: 2
-  sessions: 4
+  sessions: 20
+  # Single-use visual requests can also use spare ordinary slots. Zero disables reservation.
+  reserved_visual_sessions: 2
   queue: 20
   steering_pending: 16
   steering_bytes: 32768

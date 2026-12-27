@@ -6,7 +6,7 @@ import secrets
 import tempfile
 from pathlib import Path
 
-from ..common import require
+from ..common import Fault, require
 from ..config import CODEX, IMAGE
 from ..services.files import validate_image
 from . import Registry, driver_type
@@ -219,6 +219,12 @@ async def probe(cfg, args):
                     "Codex resumed a different session.",
                 )
                 evidence["native_resume"] = True
+            except (Fault, OSError, ValueError, TimeoutError):
+                # Only the final restart is optional in guided qualification.
+                # The initial exchange, recall and steering checks must all pass.
+                if not getattr(args, "optional_resume", False):
+                    raise
+                evidence["native_resume"] = False
             finally:
                 await driver.close()
     return evidence

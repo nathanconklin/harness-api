@@ -10,6 +10,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+from urllib.parse import unquote_plus, urlsplit
 from uuid import UUID
 
 SOCKET = "/tmp/harness.sock"
@@ -353,14 +355,22 @@ class AppSubmission(Submission):
         self.thread = None
         self.steers = {}
         self.thread_request = None
+        self.config_reads = {}
 
     def prepare_rpc(self, packet):
         method = packet["method"]
         params = packet.get("params", {})
-        if method in ("thread/start", "thread/resume"):
+        if method in ("config/read", "configRequirements/read"):
+            expected = {"cwd": "/workspace", "includeLayers": False} if method == "config/read" else None
+            if self.thread_request or self.thread or params != expected:
+                raise ValueError("Invalid search configuration read")
+            self.config_reads[packet["id"]] = method
+        elif method in ("thread/start", "thread/resume"):
             if (
                 self.thread_request
                 or self.thread
+                or set(params) - {"model", "cwd", "sandbox", "approvalPolicy", "threadId", "excludeTurns"}
+                or params.get("cwd") != "/workspace"
                 or params.get("sandbox") != "read-only"
                 or params.get("approvalPolicy") != "never"
             ):
@@ -377,8 +387,12 @@ class AppSubmission(Submission):
                 raise ValueError("Unexpected turn input")
             text = items[0]["text"]
             if method == "turn/start":
+                if set(params) - {"threadId", "input", "effort"}:
+                    raise ValueError("Unexpected turn overrides")
                 self.prepare(text)
             else:
+                if set(params) - {"threadId", "input", "expectedTurnId", "clientUserMessageId"}:
+                    raise ValueError("Unexpected steering overrides")
                 if not self.turn or params.get("expectedTurnId") != self.turn:
                     return False
                 self.steers[packet["id"]] = (
@@ -391,6 +405,18 @@ class AppSubmission(Submission):
 
     def observe(self, packet):
         if "method" not in packet:
+            read = self.config_reads.pop(packet["id"], None)
+            if read:
+                result = packet.get("result") or {}
+                projection = (
+                    {"mode": result.get("config", {}).get("web_search")}
+                    if read == "config/read"
+                    else {"allowed": (result.get("requirements") or {}).get("allowedWebSearchModes")}
+                )
+                ident = packet["id"]
+                packet.clear()
+                packet.update(id=ident, result=projection)
+                return
             if "error" in packet:
                 self.steers.pop(packet["id"], None)
                 if packet["id"] == self.thread_request and not self.session:
@@ -436,6 +462,101 @@ class AppSubmission(Submission):
         return super().dispatch_tool(req, turn)
 
 
+UNSAFE_RESULT = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]|(?:hapi_|sk-|ghp_|gho_)[\w.-]{12,}|"
+    r"bearer\s+[\w.~-]+|private key-----|https?://[^\s/]*@|(?:token|secret|password|passwd|signature|credential|"
+    r"api[_-]?key|authorization|session[_-]?id|x-amz-[\w-]+|x-goog-[\w-]+|[?&;#](?:key|auth|sig|jwt))\s*=",
+    re.I,
+)
+
+
+def result_text(value, limit):
+    if not isinstance(value, str) or not value.strip() or len(value) > 16384:
+        return None
+    probe = value
+    for _ in range(4):
+        if UNSAFE_RESULT.search(probe):
+            return None
+        decoded = unquote_plus(probe)
+        if decoded == probe:
+            return value[:limit]
+        probe = decoded
+    return None
+
+
+def result_url(value):
+    if not isinstance(value, str) or len(value) > 4096 or result_text(value, 4096) != value:
+        return None
+    try:
+        parsed = urlsplit(value)
+        host = (parsed.hostname or "").rstrip(".")
+        if (
+            parsed.scheme not in ("https", "http")
+            or parsed.username is not None
+            or parsed.port not in (None, 80, 443)
+            or re.search(r"[\s\\]", value)
+            or "%" in host
+            or host.endswith((".local", ".internal", ".localhost"))
+        ):
+            return None
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_global and not ip.is_multicast:
+                return value
+        except ValueError:
+            if "." in host and not re.fullmatch(
+                r"(?i:(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*)", host
+            ):
+                return value
+    except ValueError:
+        pass
+    return None
+
+
+def search_results(items):
+    """The App Server schema allows arbitrary JSON. Never forward an opaque item."""
+    results = []
+    clipped = len(items) > 100
+    for position, item in enumerate(items[:100], 1):
+        if not isinstance(item, dict) or item.get("type") != "text_result":
+            continue
+        url = result_url(item.get("url"))
+        if not url:
+            continue
+        result = dict(type="text_result", url=url, position=position)
+        for key, limit in (("title", 512), ("snippet", 1024), ("ref_id", 128)):
+            value = item.get(key)
+            clean = result_text(value, limit)
+            if clean and (key != "ref_id" or re.fullmatch(r"[\w.:-]{1,128}", value)):
+                result[key] = clean
+            if isinstance(value, str) and len(value) > limit:
+                clipped = True
+        rank = item.get("rank")
+        if type(rank) is int and 0 < rank <= 2**31 - 1:
+            result["rank"] = rank
+        results.append(result)
+    return dict(results=results, result_count=len(items), results_truncated=clipped)
+
+
+def search_item(item):
+    """Forward only bounded action fields. The display query can be a page URL."""
+    action = item["action"] if isinstance(item.get("action"), dict) else {}
+    kind = action.get("type")
+    if kind not in ("search", "openPage", "findInPage"):
+        kind = "other"
+    safe = {"type": "webSearch", "id": item["id"], "action": {"type": kind}}
+    if kind in ("openPage", "findInPage"):
+        if url := result_url(action.get("url")):
+            safe["action"]["url"] = url
+    elif kind == "search":
+        queries = action.get("queries") or [action.get("query") or item.get("query")]
+        if isinstance(queries, list):
+            safe["queries"] = [q for q in queries[:16] if isinstance(q, str) and 0 < len(q) <= 1024]
+    if isinstance(item.get("results"), list):
+        safe.update(search_results(item["results"]))
+    return safe
+
+
 async def app_stdio(argv, reader, submission, pending):
     child = await asyncio.create_subprocess_exec(
         *argv,
@@ -459,9 +580,21 @@ async def app_stdio(argv, reader, submission, pending):
             if "method" in packet:
                 method = packet["method"]
                 if method in ("item/started", "item/completed"):
-                    if packet["params"]["item"]["type"] != "userMessage":
+                    params = packet["params"]
+                    item = params["item"]
+                    if item["type"] == "webSearch":
+                        packet["params"] = {
+                            k: params[k]
+                            for k in ("threadId", "turnId", "startedAtMs", "completedAtMs")
+                            if k in params
+                        }
+                        packet["params"]["item"] = search_item(item)
+                    elif item["type"] != "userMessage":
                         continue
-                elif method not in ("turn/started", "turn/completed"):
+                elif method in ("turn/started", "turn/completed"):
+                    # Full turn snapshots can repeat all the unfiltered items.
+                    packet["params"]["turn"].pop("items", None)
+                else:
                     continue
             submission.observe(packet)
             emit(event="rpc", packet=packet)
@@ -504,8 +637,36 @@ async def app_stdio(argv, reader, submission, pending):
         await child.wait()
 
 
+def verify_search_host(binary, expected):
+    path = Path(binary).with_name("codex-code-mode-host")
+    if not (
+        isinstance(expected, str)
+        and re.fullmatch("[a-f0-9]{64}", expected)
+        and path.is_absolute()
+        and path.is_file()
+        and not path.is_symlink()
+        and os.access(path, os.X_OK)
+        and path.stat().st_uid in (0, os.getuid())
+        and not path.stat().st_mode & 0o022
+    ):
+        raise ValueError("Invalid search helper")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise ValueError("Changed search helper")
+    return str(path)
+
+
 async def supervise(profile, access, argv, settings):
-    emit(sandbox_ready=True, profile=profile, access=access)
+    host_hash = os.environ.pop("HARNESS_CODE_MODE_HOST_SHA256", None)
+    if settings["web_search"] != "disabled":
+        verify_search_host(argv[0], host_hash)
+    emit(
+        sandbox_ready=True,
+        profile=profile,
+        access=access,
+        web_search=settings["web_search"],
+        code_mode_host_sha256=host_hash,
+    )
     config = json.loads(sys.stdin.buffer.readline(LIMIT))
     allowed = check_tools(config, settings)
     loop = asyncio.get_running_loop()
@@ -611,9 +772,15 @@ def readonly(content, target):
     return ["--ro-bind-data", str(fd), target]
 
 
-def requirements():
+def requirements(mode="disabled"):
+    allowed = [] if mode == "disabled" else [mode]
     config = (
-        'allow_managed_hooks_only = true\n[features]\nhooks = true\n[hooks]\nmanaged_dir = "/opt/harness"\n'
+        "allowed_web_search_modes = "
+        + json.dumps(allowed)
+        + "\n"
+        + (
+            'allow_managed_hooks_only = true\n[features]\nhooks = true\n[hooks]\nmanaged_dir = "/opt/harness"\n'
+        )
     )
     for event in HOOKS:
         timeout = 3 if event == "Interrupt" else 10
@@ -623,6 +790,29 @@ def requirements():
 
 def launch(policy, binary, args):
     app = args == ["app-server", "--listen", "stdio://"] and policy["mode"] in ("normal", "plan", "goal")
+    mode = policy.get("web_search", "disabled")
+    if mode not in ("live", "cached", "disabled") or (mode != "disabled" and not app):
+        raise SystemExit(3)
+    if not app:
+        # Only the driver-generated overrides are legitimate, including on resume.
+        tail = list(args[6:])
+        if tail[:1] == ["--model"] and len(tail) >= 2 and not tail[1].startswith("-"):
+            del tail[:2]
+        while tail[:1] == ["-c"] and len(tail) >= 2:
+            option = tomllib.loads(tail[1])
+            if not (
+                set(option) == {"model_reasoning_effort"}
+                and isinstance(option["model_reasoning_effort"], str)
+                or tail[1]
+                in (
+                    'features.code_mode.direct_only_tool_namespaces=["image_gen"]',
+                    'features.code_mode.direct_only_tool_namespaces=["mcp__harness"]',
+                )
+            ):
+                raise SystemExit(3)
+            del tail[:2]
+        if tail and not (len(tail) == 2 and tail[0] == "resume" and str(UUID(tail[1])) == tail[1]):
+            raise SystemExit(3)
     profile = Path(policy["credential_ref"])
     login = profile / "auth.json"
     proxy_path = profile / "provider.sock"
@@ -656,8 +846,8 @@ def launch(policy, binary, args):
     memory = policy["memory_mib"] * 1024**2
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     resource.setrlimit(resource.RLIMIT_FSIZE, (policy["max_workspace"], policy["max_workspace"]))
-    cfg = """cli_auth_credentials_store = "file"
-web_search = "disabled"
+    cfg = "web_search = " + json.dumps(mode) + "\n"
+    cfg += """cli_auth_credentials_store = "file"
 check_for_update_on_startup = false
 [tui]
 status_line = ["model-with-reasoning", "current-dir"]
@@ -677,6 +867,7 @@ hooks = true
     image = policy["mode"] == "image"
     cfg += "image_generation = true\n" if image else "image_generation = false\n"
     if app and policy["mcp_tools"]:
+        # Keep broker tools direct. Responses Lite reserves the web namespace.
         cfg += '\n[features.code_mode]\ndirect_only_tool_namespaces = ["mcp__harness"]\n'
     cfg += mcp_config(policy["mcp_tools"], image)
     cmd = [
@@ -732,9 +923,22 @@ hooks = true
         str(proxy_path),
         "/provider.sock",
     ]
+    if mode != "disabled":
+        # Codex owns this local stdio child. Bind just its executable and verify
+        # again inside the namespace before accepting the supervisor handshake.
+        pin = policy.get("code_mode_host_sha256")
+        helper = verify_search_host(binary, pin)
+        cmd += [
+            "--ro-bind",
+            helper,
+            "/bin/codex-code-mode-host",
+            "--setenv",
+            "HARNESS_CODE_MODE_HOST_SHA256",
+            pin,
+        ]
     if Path("/usr/lib64").exists():
         cmd += ["--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64"]
-    cmd += readonly(requirements(), "/etc/codex/requirements.toml")
+    cmd += readonly(requirements(mode), "/etc/codex/requirements.toml")
     cmd += readonly(cfg, "/private/codex/config.toml")
     for key, val in dict(
         HOME="/private",

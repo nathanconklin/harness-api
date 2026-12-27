@@ -175,6 +175,13 @@ class Auth:
                     allowed_routes={CODEX, IMAGE},
                     max_goal_seconds=0,
                 )
+                search = self.db.settings.web_search
+                if search.mode != "disabled":
+                    policy.scopes.add("search:" + search.mode)
+                    if search.application_query_details and search.retain_queries:
+                        policy.scopes.add("search:queries:read")
+                    if search.application_source_details and search.detail_retention_days:
+                        policy.scopes.add("search:sources:read")
                 return Identity(kid, row["owner"], policy, application=True)
             policy = self.db.settings.key_policies.get(row["policy"])
             if policy:

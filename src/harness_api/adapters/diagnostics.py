@@ -52,6 +52,58 @@ FAILURE_CODES = (
 )
 
 
+def search_turn_failure(turn):
+    """Classify a disposable probe without forwarding provider text or details."""
+    if turn.get("status") == "completed":
+        return "Codex completed without a matching Stop hook."
+    if turn.get("status") == "interrupted":
+        return "Codex interrupted the search probe."
+    error = turn.get("error")
+    if not isinstance(error, dict):
+        return "Codex did not confirm the search probe."
+    info = error.get("codexErrorInfo")
+    if isinstance(info, dict):
+        info = next(iter(info), None)
+    category = (
+        info
+        if info
+        in (
+            "badRequest",
+            "usageLimitExceeded",
+            "rateLimitExceeded",
+            "serverOverloaded",
+            "modelNotFound",
+            "unauthorized",
+            "sandboxError",
+            "internalServerError",
+            "httpConnectionFailed",
+            "responseStreamConnectionFailed",
+            "responseStreamDisconnected",
+            "inferenceHookDenied",
+        )
+        else "unknown"
+    )
+    text = " ".join(str(error.get(k) or "")[:4096] for k in ("message", "additionalDetails")).lower()
+    hints = [
+        term
+        for term in (
+            "namespace",
+            "reserved",
+            "collision",
+            "invalid schema",
+            "web_search",
+            "web.run",
+            "unsupported",
+            "invalid_request_error",
+            "code-mode-host",
+            "quota",
+            "timeout",
+        )
+        if term in text
+    ]
+    return f"Codex search probe failed ({category}). Diagnostic categories: {', '.join(hints) or 'none'}."
+
+
 def rejection(name, reason):
     """The controller and an older or custom launcher can send different fields."""
     name = name if name in HOOKS else "hook"

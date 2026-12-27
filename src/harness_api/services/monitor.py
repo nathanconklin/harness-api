@@ -78,6 +78,8 @@ def process_table(proc=Path("/proc")):
 
 def actions(who, item, run, enabled):
     scopes = who.policy.scopes
+    if item.get("cleanup_failed"):
+        return ["stop"] if "sessions:control" in scopes else []
     allowed = []
     if item["external"] or item["state"] in ("starting", "stopping"):
         return []
@@ -148,6 +150,20 @@ class Monitor:
         who.need("dashboard:read", "conversations:read")
         now = self.db.clock.now()
         rows, log = [], []
+        host = "dashboard:host" in who.policy.scopes
+        sessions = self.svc.sessions
+        capacity = None
+        memory = {}
+        if host and not history:
+            capacity = sessions.capacity()
+            memory = {cid: lease.memory_bytes() for cid, lease in sessions.live.items()}
+            measured = [value for value in memory.values() if value is not None]
+            capacity.update(
+                executing=sum(lease.state == "busy" for lease in sessions.live.values()),
+                concurrent_limit=self.svc.cfg.limits.concurrent,
+                memory_bytes=sum(measured) if measured or not memory else None,
+                memory_sample_count=len(measured),
+            )
 
         def record(cid, ts, kind, reason=None):
             if ts >= now - DAY:
@@ -172,6 +188,14 @@ class Monitor:
             if model not in who.policy.allowed_routes:
                 continue
             item = self.svc.sessions.snapshot(c)
+            lease = sessions.live.get(cid)
+            item["memory_bytes"] = memory.get(cid) if host else lease.memory_bytes() if lease else None
+            item["reclaimable"] = bool(
+                lease
+                and c["recovery"] != "blocked"
+                and not sessions.locks[cid].locked()
+                and sessions.reclaimable(cid, lease)
+            )
             pending = self.db.pending(cid)
             run = pending[0] if pending else None
             status = item["run_status"]
@@ -200,6 +224,8 @@ class Monitor:
             ):
                 ts, kind, reason = ev
                 if kind not in STATES:
+                    if kind in ("session.cleanup_failed", "session.capacity_refused"):
+                        record(cid, ts, kind, reason)
                     continue
                 last = ts
                 if kind == "session.starting":
@@ -235,6 +261,8 @@ class Monitor:
                 status=display,
                 run_id=run and run["id"],
                 mode=run and run["mode"],
+                search_mode=run and run.get("web_search", {}).get("mode"),
+                search_status=run and run.get("web_search", {}).get("status"),
                 queued=sum(x["status"] == "queued" for x in pending),
                 started_at=utc(started),
                 stopped_at=utc(stopped),
@@ -244,7 +272,6 @@ class Monitor:
             )
             item["actions"] = actions(who, item, run, self.svc.router.registry.available(model))
             rows.append(item)
-        host = "dashboard:host" in who.policy.scopes
         if host and self.external_available:
             for key, started, stopped in self.db.sql(
                 "SELECT * FROM standalone WHERE stopped IS NULL OR stopped>=?", now - DAY
@@ -286,6 +313,7 @@ class Monitor:
             simulation=self.svc.router.registry.simulation,
             host_monitoring=self.external_available if host else None,
             counts=totals,
+            capacity=capacity,
             total=len(rows),
             page=page,
             limit=limit,

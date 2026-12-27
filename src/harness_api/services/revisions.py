@@ -53,9 +53,16 @@ class Revisions:
         require(not self.svc.sessions.due(cid), 503, "revision_expired", "The review deadline has elapsed.")
         require(
             r["mode"] == "goal"
-            and self.db.sql(
-                "SELECT 1 FROM steering_instructions WHERE rid=? AND status='delivered'", rid
-            ).fetchone(),
+            and (
+                self.db.sql(
+                    "SELECT 1 FROM steering_instructions WHERE rid=? AND status='delivered'", rid
+                ).fetchone()
+                or self.db.sql(
+                    "SELECT 1 FROM search_actions a JOIN search_turns t ON t.id=a.turn_id WHERE t.rid=? AND t.id=?",
+                    rid,
+                    r.get("search_turn"),
+                ).fetchone()
+            ),
             502,
             "unexpected_revision",
         )

@@ -90,7 +90,10 @@ installed = Path(harness_api.__file__).parent
 for name in (
     "adapters/__init__.py", "adapters/codex_app_server.py", "adapters/steering.py", "adapters/rpc.py",
     "services/revisions.py", "services/steering.py", "services/goals.py", "services/planning.py", "services/sessions.py",
-    "services/portable.py", "config.py", "backup.py", "adapters/mock.py",
+    "search/__init__.py", "search/models.py", "search/normalize.py", "search/policy.py",
+    "search/registry.py", "search/evidence.py", "search/native.py", "search/qualification.py",
+    "platforms/process.py", "platforms/linux.py", "services/files.py", "services/monitor.py",
+    "services/portable.py", "common.py", "config.py", "backup.py", "adapters/mock.py",
     "adapters/cli.py", "adapters/probe.py", "adapters/tools.py",
     "adapters/images.py", "adapters/context.py", "adapters/diagnostics.py", "qualification.py", "routing.py",
     "client.py", "terminal.py", "startup.py", "startup_setup.py", "cli.py",

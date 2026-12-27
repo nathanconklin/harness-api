@@ -187,7 +187,7 @@ MANAGED_TOOLS = {
         features=("isolated_commands",),
     ),
     "harness_goal_scope": ManagedTool(
-        "After human steering assess the approved goal before further work. Use within_scope alone for unchanged scope. For revision supply the full revised objective, tasks, criteria and independent checks for approval.",
+        "After human steering or web research assess the approved goal before further work. Use within_scope alone for unchanged scope. For revision supply the full revised objective, tasks, criteria and independent checks for approval.",
         {
             "assessment": {"type": "string", "enum": ["within_scope", "revision"]},
             "objective": {"type": "string"},
@@ -268,6 +268,7 @@ def managed_tools(cfg, run, features):
         name: tool
         for name, tool in MANAGED_TOOLS.items()
         if name not in disabled
+        and (not run.get("search_probe") or name in ("harness_progress", "harness_goal_scope"))
         and run["mode"] in tool.modes
         and set(tool.features) <= set(features)
         and tool.available(cfg, run)

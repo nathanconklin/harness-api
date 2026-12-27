@@ -28,6 +28,23 @@ def parser():
     probe.add_argument("--image", action="store_true")
     probe.add_argument("--model")
     probe.add_argument("--effort")
+    search = sub.add_parser(
+        "qualify-search", help="Check one isolated native source mode and a disabled control"
+    )
+    search.add_argument("--live", action="store_true", required=True, help="Consume provider capacity")
+    search.add_argument("--mode", choices=("cached", "live"), required=True)
+    search.add_argument(
+        "--run-mode",
+        choices=("normal", "plan", "goal", "all"),
+        default="normal",
+        help="One mode uses two turns. All three share one disabled control and use four turns.",
+    )
+    search.add_argument("--model")
+    search.add_argument("--effort")
+    search.add_argument(
+        "--expected-version", required=True, help="Independently checked public Python release"
+    )
+    search.add_argument("--expected-date", required=True, help="Independently checked ISO release date")
     sub.add_parser("validate")
     sub.add_parser("start", help="Run live Codex, HTTPS and both dashboards until the terminal quits")
     server = sub.add_parser("serve")
@@ -289,6 +306,15 @@ def main():
         cfg = load_config(args.config)
         if args.command == "validate":
             print("Valid configuration for", cfg.execution_profile)
+        elif args.command == "qualify-search":
+            from .search.qualification import qualify
+
+            try:
+                print(json.dumps(asyncio.run(qualify(cfg, args)), indent=2))
+            except (TimeoutError, KeyError, TypeError, AttributeError) as exc:
+                raise SystemExit(
+                    "Search qualification failed. Check the pinned transport and provider."
+                ) from exc
         elif args.command == "probe-cli":
             from .adapters.probe import probe
 
@@ -298,12 +324,40 @@ def main():
                 raise SystemExit("Check the private qualification report and pins before probing.") from exc
         elif args.command == "doctor":
             registry = Registry(cfg)
+            from .search.native import NativeSearch
+
+            search = NativeSearch(registry)
             print(
                 json.dumps(
                     dict(
                         profile=cfg.execution_profile,
                         root=str(cfg.data_root),
                         qualified=list(registry.reports),
+                        search=dict(
+                            default=cfg.web_search.mode,
+                            qualified=[
+                                dict(
+                                    model=name,
+                                    effort=effort,
+                                    mode=mode,
+                                    run_mode=kind,
+                                    evidence=vars(cap.evidence),
+                                )
+                                for name, model in (
+                                    cfg.harnesses["codex"].models.items()
+                                    if "codex" in cfg.harnesses
+                                    else []
+                                )
+                                for effort in model.efforts
+                                for mode in sorted(cfg.web_search.allowed_modes - {"disabled"})
+                                for kind in sorted(cfg.web_search.allowed_run_modes)
+                                if (
+                                    cap := search.capabilities(
+                                        "harness-api-codex", name, effort, kind, mode
+                                    )
+                                )
+                            ],
+                        ),
                         unavailable=registry.errors,
                     ),
                     indent=2,

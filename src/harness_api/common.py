@@ -34,18 +34,22 @@ class Clock:
 
 
 class Fault(Exception):
-    def __init__(self, status, code, message, param=None):
+    def __init__(self, status, code, message, param=None, *, capacity=None):
         self.status = status
         self.code = code
         self.message = message
         self.param = param
+        self.capacity = capacity
         super().__init__(message)
 
     def body(self):
         kind = {401: "authentication_error", 403: "permission_error", 429: "rate_limit_error"}.get(
             self.status, "server_error" if self.status >= 500 else "invalid_request_error"
         )
-        return {"error": {"message": self.message, "type": kind, "code": self.code, "param": self.param}}
+        error = {"message": self.message, "type": kind, "code": self.code, "param": self.param}
+        if self.capacity is not None:
+            error["capacity"] = self.capacity
+        return {"error": error}
 
 
 def require(condition, status=400, code="invalid_parameter", message="Invalid request.", param=None):

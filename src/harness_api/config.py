@@ -35,6 +35,16 @@ SCOPES = set(
 )
 
 
+SEARCH_SCOPES = {
+    "search:cached",
+    "search:live",
+    "search:open_url",
+    "search:queries:read",
+    "search:sources:read",
+}
+SCOPES |= SEARCH_SCOPES
+
+
 def profile():
     if sys.platform == "win32":
         return "windows"
@@ -150,7 +160,11 @@ class Limits(Strict):
     goal: PositiveInt = 7200
     image: PositiveInt = 540
     concurrent: PositiveInt = 2
-    sessions: PositiveInt = 4
+    sessions: PositiveInt = 20
+    # A customized legacy limit without a reservation keeps its full ordinary capacity.
+    reserved_visual_sessions: int = Field(
+        default_factory=lambda data: 2 if data.get("sessions") == 20 else 0, ge=0, strict=True
+    )
     queue: PositiveInt = 20
     max_steps: PositiveInt = 100
     max_tool_calls: PositiveInt = 200
@@ -165,6 +179,12 @@ class Limits(Strict):
     subscribers: PositiveInt = 8
     failures_per_minute: PositiveInt = 10
 
+    @model_validator(mode="after")
+    def validate_reservation(self):
+        if self.reserved_visual_sessions >= self.sessions:
+            raise ValueError("reserved_visual_sessions must be smaller than sessions")
+        return self
+
 
 class Isolation(Strict):
     launcher: dict[str, str] = {}
@@ -177,7 +197,36 @@ class Isolation(Strict):
     approved_read_mounts: dict[str, Path] = {}
 
 
+class WebSearch(Strict):
+    version: Literal[1] = 1
+    execution: Literal["native"] = "native"
+    mode: Literal["disabled", "cached", "live"] = "live"
+    usage: Literal["auto"] = "auto"
+    code_mode_host_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    allowed_modes: set[Literal["disabled", "cached", "live"]] = {"disabled", "cached", "live"}
+    allowed_run_modes: set[Literal["normal", "plan", "goal"]] = {"normal", "plan", "goal"}
+    owner_modes: dict[str, set[Literal["disabled", "cached", "live"]]] = {}
+    retain_queries: bool = Field(default=False, strict=True)
+    application_query_details: bool = Field(default=False, strict=True)
+    application_source_details: bool = Field(default=False, strict=True)
+    detail_retention_days: int | None = Field(default=None, strict=True, gt=0)
+
+    @model_validator(mode="after")
+    def validate_search(self):
+        if self.application_query_details and not self.retain_queries:
+            raise ValueError("Application query access requires retain_queries")
+        if self.application_source_details and not self.detail_retention_days:
+            raise ValueError("Application source access requires detail_retention_days")
+        if not {"disabled", self.mode} <= self.allowed_modes or not self.allowed_run_modes:
+            raise ValueError("Include disabled and the selected search mode in allowed_modes")
+        if any(not owner or not modes <= self.allowed_modes for owner, modes in self.owner_modes.items()):
+            raise ValueError("Owner search restrictions must narrow allowed_modes")
+        return self
+
+
 class Settings(Strict):
+    # No declaration on an upgrade preserves the historical outbound policy.
+    web_search: WebSearch = WebSearch(mode="disabled", allowed_modes={"disabled"})
     project_root: Path = Field(default_factory=Path.cwd)
     runtime_root: Path = Field(default_factory=lambda: home() / "runtime")
     data_root: Path = Field(default_factory=lambda: home() / "data")
@@ -189,7 +238,7 @@ class Settings(Strict):
     isolation: Isolation = Isolation()
     limits: Limits = Limits()
     key_policies: dict[str, Policy] = {
-        "personal": Policy(scopes=SCOPES - {"dashboard:host"}, allowed_routes=set(ROUTES))
+        "personal": Policy(scopes=SCOPES - SEARCH_SCOPES - {"dashboard:host"}, allowed_routes=set(ROUTES))
     }
     session_idle_timeout_seconds: PositiveInt = 1800
     goal_checks: list[list[str]] = []
@@ -201,8 +250,15 @@ class Settings(Strict):
     defaults: dict[str, str] = {"chat": CODEX, "responses": CODEX, "images": IMAGE}
     harnesses: dict[str, Harness] = {}
 
+    @property
+    def search_detail_days(self):
+        limits = (self.web_search.detail_retention_days, self.event_retention_days)
+        return min((days for days in limits if days is not None), default=None)
+
     @model_validator(mode="after")
     def validate_settings(self):
+        if self.web_search.retain_queries and not self.search_detail_days:
+            raise ValueError("Set detail_retention_days or event_retention_days to retain queries")
         current = profile()
         if self.execution_profile not in ("auto", current):
             raise ValueError("Configured execution profile differs from actual runtime")

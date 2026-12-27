@@ -13,6 +13,7 @@ const stamp = ts => ts ? new Date(ts).toLocaleTimeString([], {hour12:false}) : "
 const date = ts => ts ? new Date(ts).toLocaleString() : "—";
 const duration = n => n == null ? "—" : [Math.floor(n/3600), Math.floor(n/60)%60, n%60].map(x=>String(x).padStart(2,"0")).join(":");
 const short = id => id.slice(-8);
+const memory = bytes => bytes == null ? "Unknown" : Math.round(bytes/1048576).toLocaleString()+" MiB";
 const nameOf = r => r.external ? "Standalone" : r.model.replace("harness-api-","").split("-").map(title).join(" ");
 let keyTimer, keyRequest=0;
 function hideKey(){
@@ -146,6 +147,11 @@ function describe(r) {
   else Object.assign(fields,{Model:r.model,Session:r.session_id,Run:r.run_id,Work:r.run_status,
     Mode:r.mode,Queued:r.queued,"Idle deadline":date(r.idle_deadline_at),
     Shutdown:r.last_shutdown_reason,Recovery:r.recovery_outcome});
+  if(r.session_pool) fields.Pool=title(r.session_pool);
+  if(r.session_id) Object.assign(fields,{Lifecycle:r.automatic_cleanup?"Single-use":"Interactive",
+    "Worker memory":memory(r.memory_bytes),Reclaimable:r.reclaimable?"Yes":"No"});
+  if(r.cleanup_failed) fields.Cleanup="Failed · retry Stop";
+  if(r.search_mode) fields["Web research"]=r.search_mode+" · "+r.search_status;
   for(const [k,v] of Object.entries(fields))dl.append(node("dt","",k),node("dd","",v??"—"));
   el("title").textContent=nameOf(r)+" · "+short(r.id);
   el("details").replaceChildren(dl,timeline(r));
@@ -166,6 +172,17 @@ function render() {
   el("profile").textContent=data.profile.toUpperCase()+" / "+(data.simulation?"Simulation":"Live");
   el("asof").textContent="Updated "+stamp(data.as_of);
   el("observer").textContent=data.host_monitoring===false?"Host monitoring unavailable":"Last 24 hours";
+  const cap=data.capacity, panel=el("capacity");
+  panel.hidden=!cap;
+  panel.replaceChildren();
+  if(cap) {
+    const partial=cap.memory_sample_count<cap.occupied && cap.memory_sample_count>0;
+    panel.append(node("strong","","Sessions "+cap.occupied+" / "+cap.total+" occupied · "+cap.available+" free"),
+      node("span","","Ordinary "+cap.ordinary+" / "+cap.ordinary_limit),
+      node("span","","Visual "+cap.visual+" · "+cap.reserved_used+" / "+cap.reserved+" reserved · "+cap.borrowed+" borrowed"),
+      node("span","","Executing "+cap.executing+" / "+cap.concurrent_limit),
+      node("span","memory","Worker memory "+memory(cap.memory_bytes)+(partial?" (partial)":"")));
+  }
   el("stats").replaceChildren(...["running","working","idle","paused","waiting","external"].map(s=>{
     const tile=node("div","stat "+s);
     tile.append(node("span","stat-name",s==="external"?"Standalone":title(s)),node("strong","",data.counts[s]));
@@ -182,7 +199,8 @@ function render() {
     const row=node("button","row");
     row.dataset.row=r.id;
     const name=node("span","name",nameOf(r));
-    name.append(node("span","id",short(r.id)));
+    name.append(node("span",r.session_pool==="visual"?"visual-id":"id",
+      (r.session_pool==="visual"?"Visual · ":"")+short(r.id)));
     row.append(name,node("span","badge "+r.status,title(r.status)),node("span","number",stamp(r.started_at)),
       node("span","number",duration(r.elapsed_seconds)),node("span","number",duration(r.idle_remaining_seconds)),
       timeline(r),node("span","dim","›"));

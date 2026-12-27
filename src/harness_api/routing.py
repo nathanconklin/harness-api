@@ -4,6 +4,8 @@ from .adapters.steering import SCOPES
 from .adapters.tools import managed_tools
 from .common import Fault, fields, require
 from .config import CODEX, CODEX_DEFAULT_IMAGE, IMAGE, ROUTES
+from .search.policy import describe
+from .search.registry import SearchRegistry
 
 
 def one(values, param):
@@ -22,6 +24,7 @@ class Router:
     def __init__(self, settings, registry):
         self.cfg = settings
         self.registry = registry
+        self.search = SearchRegistry(registry)
 
     def resolve_alias(self, model):
         if model == CODEX_DEFAULT_IMAGE:
@@ -61,6 +64,7 @@ class Router:
 
     def capabilities(self, who):
         models = []
+        executable = {"runs:execute", "conversations:write"} <= who.policy.scopes
         for route in self.routes(who):
             h = self.cfg.harnesses[ROUTES[route]]
             image = route == IMAGE
@@ -94,6 +98,7 @@ class Router:
                     adapter=ROUTES[route],
                     transport=self.registry.reports[route].get("transport", "fixture"),
                     available=True,
+                    visual_once=executable and route in (CODEX, IMAGE),
                     endpoints=["images.generations"] if image else ["chat.completions", "responses"],
                     default_model=h.image_orchestrator if image else h.default_model,
                     default_effort="provider_default" if image else h.default_reasoning_effort,
@@ -111,12 +116,16 @@ class Router:
                             id=k,
                             tokenizer=self.registry.reports[route].get("tokenizers", {}).get(k),
                             efforts=v,
+                            web_search=describe(self, who, route, k, v),
                             default_effort=h.models[k].default_effort or h.default_reasoning_effort,
                         )
                         for k, v in self.choices(who, route).items()
                     ],
                     features=features,
                     steering=steering,
+                    web_search=describe(
+                        self, who, route, h.default_model, self.choices(who, route).get(h.default_model, [])
+                    ),
                     managed_tools=tools_by_mode,
                     input_modalities=["text", "image"]
                     if "image_input" in features and {"files:read", "files:write"} <= who.policy.scopes
@@ -132,6 +141,16 @@ class Router:
         return dict(
             execution_profile=self.cfg.execution_profile,
             session_idle_timeout_seconds=self.cfg.session_idle_timeout_seconds,
+            session_management=dict(
+                visual_once=any(m["visual_once"] for m in models),
+                request_header="X-Harness-Session-Mode",
+                request_value="visual-once",
+                automatic_cleanup=True,
+                fresh_conversation_required=True,
+                max_sessions=self.cfg.limits.sessions,
+                reserved_visual_sessions=self.cfg.limits.reserved_visual_sessions,
+                max_concurrent_runs=self.cfg.limits.concurrent,
+            ),
             models=models,
             simulation=self.registry.simulation,
         )

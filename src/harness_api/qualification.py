@@ -296,6 +296,9 @@ async def collect(cfg, root, image):
     if h.text_transport == "codex-app-server":
         reports[CODEX]["transport"] = h.text_transport
         reports[CODEX]["features"].append("steering")
+    # Test resume on each disposable thread after its required checks. Restart
+    # the worker and verify the withheld marker without repeating those turns.
+    reports[CODEX]["features"].append("resume")
     provisional = root / "pending.json"
     cfg.isolation.qualification = provisional
     results = {"isolation": "passed", "text": []}
@@ -312,48 +315,45 @@ async def collect(cfg, root, image):
                     evidence = await probe(
                         cfg,
                         SimpleNamespace(
-                            live=True, image=False, model=name, effort=effort, progress=True, trace=trace
+                            live=True,
+                            image=False,
+                            model=name,
+                            effort=effort,
+                            progress=True,
+                            trace=trace,
+                            optional_resume=True,
                         ),
                     )
                 results["text"].append(evidence)
-        for feature in ("resume", "questions", "client_tools", "read_reference", "image_input"):
+        if results["text"] and all(item.get("native_resume") is True for item in results["text"]):
+            results["resume"] = "passed"
+        else:
+            reports[CODEX]["features"].remove("resume")
+            results["resume"] = "resume_failed"
+            print("Skipping resume (not confirmed for every model and effort).", flush=True)
+        for feature in ("questions", "client_tools", "read_reference", "image_input"):
             if not effective_features(h, [feature]):
                 results[feature] = "disabled_by_policy"
                 print(f"Skipping {feature} (disabled by policy).", flush=True)
                 continue
             try:
-                if feature == "resume":
-                    reports[CODEX]["features"].append("resume")
-                    atomic(provisional, encode(reports).encode())
                 for name, choices in h.models.items():
                     for effort in choices.efforts:
                         print(f"Checking {feature} with {name} ({effort})…", flush=True)
-                        if feature == "resume":
-                            result = await probe(
-                                cfg,
-                                SimpleNamespace(
-                                    live=True, image=False, model=name, effort=effort, progress=True
-                                ),
-                            )
-                            require(result["native_resume"])
-                        else:
-                            selected = cfg.model_copy(deep=True)
-                            selected.harnesses["codex"].default_model = name
-                            selected.harnesses["codex"].models[name].default_effort = effort
-                            with tempfile.TemporaryDirectory(dir=root) as folder:
-                                if feature == "image_input":
-                                    await vision_test(selected, Path(folder))
-                                else:
-                                    await interaction_test(selected, Path(folder), feature)
+                        selected = cfg.model_copy(deep=True)
+                        selected.harnesses["codex"].default_model = name
+                        selected.harnesses["codex"].models[name].default_effort = effort
+                        with tempfile.TemporaryDirectory(dir=root) as folder:
+                            if feature == "image_input":
+                                await vision_test(selected, Path(folder))
+                            else:
+                                await interaction_test(selected, Path(folder), feature)
             except (Fault, OSError, ValueError, TimeoutError) as exc:
-                if feature == "resume":
-                    reports[CODEX]["features"].remove("resume")
                 results[feature] = getattr(exc, "code", "failed")
                 print(f"Skipping {feature} ({results[feature]}).", flush=True)
             else:
                 results[feature] = "passed"
-                if feature != "resume":
-                    reports[CODEX]["features"].append(feature)
+                reports[CODEX]["features"].append(feature)
                 if feature == "read_reference":
                     reports[CODEX]["features"].append("permissions")
         if image:

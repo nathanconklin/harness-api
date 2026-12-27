@@ -7,12 +7,16 @@ import signal
 
 from ..common import Fault, encode, parse, require
 
+# The WSL controller's memory_mib argument sets RLIMIT_AS (virtual mappings).
+# V8 reserves a large inaccessible region even for a single small calculation.
+SEARCH_ADDRESS_MIB = 16 * 1024
+
 
 class Process:
     process = None
     job = None
 
-    async def launch(self, cfg, workspace, provider, mode, argv, *, mcp_tools=None):
+    async def launch(self, cfg, workspace, provider, mode, argv, *, mcp_tools=None, search_mode="disabled"):
         profile = cfg.execution_profile
         isolation = cfg.isolation
         policy = dict(
@@ -32,6 +36,14 @@ class Process:
             host_mounts=[],
             max_workspace=cfg.limits.max_workspace,
         )
+        search = provider == "codex" and search_mode != "disabled"
+        if provider == "codex":
+            policy["web_search"] = search_mode
+            if search:
+                require(profile == "wsl2", 503, "search_mode_unsupported")
+                require(cfg.web_search.code_mode_host_sha256, 503, "search_host_unverified")
+                policy["code_mode_host_sha256"] = cfg.web_search.code_mode_host_sha256
+                policy["memory_mib"] = max(isolation.memory_mib, SEARCH_ADDRESS_MIB)
         if mcp_tools is not None:
             policy["mcp_tools"] = mcp_tools
         env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
@@ -42,6 +54,8 @@ class Process:
             from .linux import Group
 
             self.job = Group(isolation)
+            if search:
+                args = self.job.confine_search(isolation.memory_mib, args)
             args = self.job.wrap(args)
         self.process = await asyncio.create_subprocess_exec(
             *args,
@@ -62,6 +76,14 @@ class Process:
             # The approved launcher must wait for this handshake before spawning children.
             await self.send({"start_isolation": True})
         receipt = await self.receive()
+        if provider == "codex":
+            require(
+                receipt.get("web_search") == search_mode
+                and receipt.get("code_mode_host_sha256") == policy.get("code_mode_host_sha256"),
+                503,
+                "search_attestation_failed",
+                "The isolated controller did not confirm search policy.",
+            )
         require(
             receipt.get("sandbox_ready") is True
             and receipt.get("profile") == profile

@@ -5,8 +5,9 @@ import hashlib
 from uuid import UUID
 
 from ..common import Fault, require
+from ..search.evidence import native_results
 from .cli import CodexCLI
-from .diagnostics import rejection
+from .diagnostics import rejection, search_turn_failure
 from .rpc import Rpc
 from .steering import ActiveTurn, SteeringCapabilities, SteeringResult
 from .tools import client_functions, managed_tools
@@ -61,6 +62,7 @@ class CodexAppServer(CodexCLI):
         self.stop = None
         self.completed = None
         self.mode = r["mode"]
+        self.search_probe = bool(r.get("search_probe"))
         self.effort = r["effective"]["reasoning_effort"]
         self.managed = managed_tools(self.cfg, r, self.features)
         self.clients = client_functions(self.cfg, r, self.features)
@@ -68,8 +70,18 @@ class CodexAppServer(CodexCLI):
         tools = [tool.schema(name, self.cfg, r) for name, tool in self.managed.items()]
         tools.extend(self.clients.values())
         argv = [h.executable[self.cfg.execution_profile], "app-server", "--listen", "stdio://"]
+        policy = r.get("search_policy", {})
+        self.search_mode = r.get("search_mode", "disabled")
+        self.keep_query = policy.get("retain_queries", False)
+        self.search_evidence = policy.get("evidence") or {}
         await self.channel.launch(
-            self.cfg, self.workspace, "codex", r["mode"], argv, mcp_tools=sorted(self.allowed)
+            self.cfg,
+            self.workspace,
+            "codex",
+            r["mode"],
+            argv,
+            mcp_tools=sorted(self.allowed),
+            **({"search_mode": self.search_mode} if self.search_mode != "disabled" else {}),
         )
         await self.channel.send(dict(op="configure", tools=tools))
         require((await self.channel.receive()).get("event") == "configured", 502, "not_ready")
@@ -84,6 +96,20 @@ class CodexAppServer(CodexCLI):
             "codex_login",
             "Dedicated Codex login required.",
         )
+        if self.search_mode != "disabled" or r.get("search_probe"):
+            read = await self.rpc.request("config/read", {"cwd": "/workspace", "includeLayers": False})
+            limits = await self.rpc.request("configRequirements/read", None)
+            allowed = limits.get("allowed")
+            expected = set() if self.search_mode == "disabled" else {self.search_mode}
+            require(
+                read.get("mode") == self.search_mode
+                and isinstance(allowed, list)
+                and all(isinstance(item, str) for item in allowed)
+                and set(allowed) - {"disabled"} == expected,
+                503,
+                "search_attestation_failed",
+                "Unexpected native search restrictions.",
+            )
         options = dict(
             model=r["effective"]["underlying_model"],
             cwd="/workspace",
@@ -231,6 +257,8 @@ class CodexAppServer(CodexCLI):
             )
             self.completed = turn["id"]
             self.finish_window("turn_ended")
+            if self.search_probe and (turn.get("status") != "completed" or not self.stop):
+                raise Fault(502, "turn_failed", search_turn_failure(turn))
             require(
                 turn["status"] == "completed" and self.stop,
                 502,
@@ -241,6 +269,45 @@ class CodexAppServer(CodexCLI):
             self.steers.clear()
         else:
             item = p["item"]
+            if item["type"] == "webSearch":
+                require(
+                    self.search_mode != "disabled"
+                    and self.started
+                    and self.started == p["turnId"] == self.confirmed_turn
+                    and not self.completed,
+                    502,
+                    "unexpected_search",
+                    "Search outside the authorized turn.",
+                )
+                if self.mode == "goal":
+                    self.scope_pending = True
+                action = item.get("action") or {}
+                event = dict(
+                    event="web_search",
+                    turn_id=p["turnId"],
+                    provider_id=item["id"],
+                    action=action.get("type", "other"),
+                    phase="started" if method == "item/started" else "ended",
+                    provider_time=p.get("startedAtMs" if method == "item/started" else "completedAtMs"),
+                )
+                if self.keep_query and event["action"] == "search":
+                    event["queries"] = item.get("queries", [item.get("query")])
+                if action.get("url"):
+                    event["url"] = action["url"]
+                if method == "item/completed":
+                    if self.search_probe:
+                        # Only these aggregate facts leave the disposable probe.
+                        event["array_present"] = isinstance(item.get("results"), list)
+                        event["reported_count"] = item.get("result_count")
+                    if event["action"] == "search":
+                        proof = (
+                            dict(structured_results=True, result_titles=True, result_snippets=True)
+                            if self.search_probe
+                            else self.search_evidence
+                        )
+                        event.update(native_results(item, proof))
+                self.events.put_nowait(event)
+                return
             if item["type"] != "userMessage":
                 return
             sid = item.get("clientId")

@@ -42,6 +42,8 @@ def make_plan(c, r, text, checks):
         approved=False,
         workspace_version=c["workspace_version"],
         created_by_run=r["id"],
+        search_mode=r.get("search_policy", {}).get("mode", "disabled"),
+        search_sources=r.get("search_sources", []),
         criteria=proposed.get("criteria", [text[:1024]]),
         tasks=proposed.get("tasks", [text[:1024]]),
         checks=checks or proposed.get("checks", []),

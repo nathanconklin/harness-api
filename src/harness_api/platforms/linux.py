@@ -82,6 +82,15 @@ def command(workspace, argv, readonly):
     return args
 
 
+_LIMIT_SEARCH_DATA = """
+import os, resource, sys
+limit = resource.RLIMIT_DATA
+cap = min(n for n in (*resource.getrlimit(limit), int(sys.argv[1])) if n >= 0)
+resource.setrlimit(limit, (cap, cap))
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
 class Group:
     def __init__(self, cfg):
         relative = Path("/proc/self/cgroup").read_text().strip().split("::")[-1].lstrip("/")
@@ -111,6 +120,28 @@ class Group:
             raise Fault(
                 503, "cgroup_unavailable", "Delegate memory, CPU and PID controllers to the supervisor."
             ) from None
+
+    def memory_current(self):
+        """Current cgroup charge in bytes. A worker may exit during sampling."""
+        try:
+            value = int((self.root / "memory.current").read_text())
+            return value if value >= 0 else None
+        except (ValueError, OSError):
+            return None
+
+    def confine_search(self, memory_mib, args):
+        """Verify the real memory ceiling before allowing V8 address reservations."""
+        try:
+            swap = self.root / "memory.swap.max"
+            swap.write_text("0")
+            if (
+                int(swap.read_text()) != 0
+                or int((self.root / "memory.max").read_text()) != memory_mib * 1024**2
+            ):
+                raise ValueError("memory limits did not take effect")
+        except (OSError, ValueError):
+            raise Fault(503, "cgroup_unavailable", "Cannot confirm search worker memory limits.") from None
+        return [sys.executable, "-I", "-c", _LIMIT_SEARCH_DATA, str(memory_mib * 1024**2), *args]
 
     def wrap(self, args):
         """Enter the bounded group before executing the controller or a project command."""

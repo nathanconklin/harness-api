@@ -256,6 +256,281 @@ def workspace_test(api, reviewer, route):
     print("Verified result and imported copy", imported)
 
 
+def research_tools():
+    from harness_api.search.normalize import CLIENT_SCHEMAS, SCHEMAS
+
+    return [
+        dict(
+            type="function",
+            function=dict(
+                name=name,
+                parameters=dict(
+                    type="object", properties=props, required=[key], additionalProperties=False
+                ),
+            ),
+        )
+        for name, (props, key) in (SCHEMAS | CLIENT_SCHEMAS).items()
+    ]
+
+
+def chat_answer(result, streaming):
+    if not streaming:
+        message = result.json()["choices"][0]["message"]
+        require(not message.get("tool_calls"), "Unexpected client callback.")
+        return message.get("content")
+    packets = [line[6:] for line in result.iter_lines() if line.startswith("data: ")]
+    require(packets and packets.pop() == "[DONE]", "Incomplete chat stream.")
+    chunks = [json.loads(packet) for packet in packets]
+    require(all("error" not in chunk for chunk in chunks), "Chat stream failed.")
+    choices = [choice for chunk in chunks for choice in chunk.get("choices", [])]
+    require(choices and choices[-1]["finish_reason"] == "stop", "Unexpected finish or client callback.")
+    return "".join(choice["delta"].get("content", "") for choice in choices)
+
+
+def verify_evidence(request, result, rid, events):
+    """Compare all public research chunks with independently authorized replay."""
+    from harness_api.search.evidence import PUBLIC_EVENTS
+
+    frames = [json.loads(line[6:]) for line in result.iter_lines() if line.startswith("data: {")]
+    inline = [f["harness"]["event"] for f in frames if "harness" in f]
+    require(
+        inline and inline == [e for e in events if e["type"].startswith(PUBLIC_EVENTS)],
+        "Inline evidence differs from replay.",
+    )
+    require(
+        all(f["choices"][0]["delta"] == {} for f in frames if "harness" in f), "Evidence in assistant text."
+    )
+    rows = []
+    after = 0
+    while True:
+        page = request(
+            "GET", "harness/runs/" + rid, params={"include": "web_search.sources", "after": after}
+        ).json()["sources"]
+        rows.extend(page["data"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+        require(cursor > after and len(rows) < 2500, "Source pagination failed.")
+        after = cursor
+    by_seq = {row["seq"]: row for row in rows}
+    results = [e for e in inline if e["type"] == "source.discovered"]
+    for event in results:
+        row = by_seq.get(event["id"])
+        require(
+            row
+            and row.get("url")
+            and all(
+                row.get(k) == event["data"].get(k)
+                for k in ("search_id", "source_id", "url", "title", "snippet", "position", "ref_id")
+            ),
+            "Expanded source mismatch.",
+        )
+    verified = {
+        e["data"]["search_id"]
+        for e in inline
+        if e["type"] == "web_search.completed"
+        and e["data"]["action"] == "search"
+        and e["data"].get("retrieval") == "verified"
+    }
+    require(verified <= {e["data"]["search_id"] for e in results}, "Missing returned result evidence.")
+    print(
+        "inline events",
+        len(inline),
+        "results",
+        len(results),
+        "confirmed searches",
+        len(verified),
+        "confirmed pages",
+        sum(e["type"] == "web_page.opened" for e in inline),
+        flush=True,
+    )
+    return len(results)
+
+
+def search_test(request, model, args):
+    """Each case sends exactly one inference. All follow-up checks are read-only."""
+    import datetime
+    import re
+
+    from harness_api.search.qualification import answer_links, release_checks, release_prompt
+
+    require(
+        model["transport"] == "codex-app-server" and args.search in model["web_search"]["modes"],
+        "Qualify the selected App Server search mode for this key first.",
+    )
+    version = args.expected_version
+    require(
+        version and re.fullmatch(r"3\.\d{1,2}\.\d{1,3}", version) and args.expected_date,
+        "Provide an independently checked Python release version and date.",
+    )
+    date = datetime.date.fromisoformat(args.expected_date).isoformat()
+    prompt = release_prompt(args.search, version)
+    cid = None
+    previous = None
+    evidence = getattr(args, "evidence", False)
+    received = 0
+    cases = [("explicit", args.search, prompt, {})]
+    if args.application_key:
+        require(
+            model["web_search"]["default_mode"] == "live"
+            and model["web_search"]["query_details"]
+            and "goal" not in model["web_search"]["run_modes"],
+            "Check application permissions and query detail configuration.",
+        )
+        cases += [
+            (
+                "chatbot",
+                "live",
+                "Perform a new native web search on python.org for the Python 3.15 release schedule. Link the official PEP. Use no other tools.",
+                {"stream": True, "tool_ids": ["server:websearch"]},
+            ),
+            (
+                "research",
+                "live",
+                "Perform a new native web search for the official Python 3.13.0 release date. Link its python.org release page. Do not use document, analysis or other tools.",
+                {"params": {"function_calling": "native"}, "tools": research_tools()},
+            ),
+        ]
+    if evidence:
+        features = model["web_search"]["evidence"]
+        require(
+            features.get("inline_chat_events") and features.get("source_details"),
+            "Authorize application source details with finite retention first.",
+        )
+        cases.append(
+            (
+                "quantum",
+                "live",
+                "Research the latest developments in quantum computing and compare three recent announcements. "
+                "Use fresh native searches and link to all three primary sources. Keep the comparison concise.",
+                {"stream": True, "tool_ids": ["server:websearch"]},
+            )
+        )
+    cases.append(
+        ("disabled", "disabled", "If web search is disabled say UNAVAILABLE. Do not use earlier links.", {})
+    )
+    queries = 0
+    for case, mode, question, options in cases:
+        if not options:
+            options = {"harness": {"web_search": {"mode": mode, "usage": "auto", "execution": "native"}}}
+        headers = {"Idempotency-Key": str(uuid.uuid4())}
+        if evidence:
+            options = dict(options, stream=True)
+            headers["X-Harness-Search-Evidence"] = "true"
+        if cid:
+            headers["X-Harness-Conversation-Id"] = cid
+        started = time.monotonic()
+        result = request(
+            "POST",
+            "chat/completions",
+            headers=headers,
+            json={
+                "model": model["id"],
+                "messages": [dict(role="user", content=question)],
+                **options,
+            },
+        )
+        seconds = time.monotonic() - started
+        require(result.headers["x-harness-web-search-mode"] == mode, "Wrong mode.")
+        require(cid in (None, result.headers["x-harness-conversation-id"]), "Conversation changed.")
+        cid = result.headers["x-harness-conversation-id"]
+        rid = result.headers["x-harness-run-id"]
+        answer = chat_answer(result, options.get("stream"))
+        require(answer, "Missing chat answer.")
+        if not args.application_key:
+            session = request("GET", "harness/sessions/" + cid).json()
+            require(
+                session["session_id"] and session["session_id"] != previous, "Expected worker replacement."
+            )
+            previous = session["session_id"]
+        events = []
+        for _ in range(25):
+            page = request(
+                "GET",
+                "harness/conversations/" + cid + "/events",
+                params={"poll": "true", "run_id": rid, "after": events[-1]["id"] if events else 0},
+            ).json()["data"]
+            events.extend(page)
+            if len(page) < 100:
+                break
+        require(any(e["type"] == "run.completed" for e in events), "Incomplete event history.")
+        if evidence:
+            received += verify_evidence(request, result, rid, events)
+        require(
+            all(e["run_id"] == rid and e["conversation_id"] == cid for e in events), "Wrong replay scope."
+        )
+        state = request("GET", "harness/runs/" + rid).json()
+        require(
+            state["status"] == "completed" and state["web_search"]["mode"] == mode, "Run policy mismatch."
+        )
+        details = [e for e in events if e["type"].startswith("web_search.") and e["data"].get("query")]
+        if details:
+            first = details[0]
+            replay = request(
+                "GET",
+                "harness/conversations/" + cid + "/events",
+                params={"poll": "true", "run_id": rid},
+                headers={"Last-Event-ID": str(first["id"] - 1)},
+            ).json()["data"]
+            require(replay and first == replay[0], "Search detail replay mismatch.")
+            queries += len(details)
+        actions = {e["data"]["search_id"] for e in events if e["type"] == "web_search.started"}
+        if mode == "disabled":
+            require(
+                not actions
+                and not details
+                and not any(e["type"] == "web_search.completed" for e in events)
+                and any(e["type"] == "session.ready" for e in events)
+                and not any(e["type"] == "session.reused" for e in events),
+                "Unexpected activity on the disabled worker.",
+            )
+        else:
+            require(
+                any(
+                    e["type"] == "web_search.completed"
+                    and e["data"]["action"] == "search"
+                    and e["data"]["search_id"] in actions
+                    for e in events
+                ),
+                "Search action unconfirmed.",
+            )
+            links = answer_links(answer)
+            if case == "explicit":
+                require(all(release_checks(answer, version, date).values()), "Dated source mismatch.")
+            elif case == "quantum":
+                require(len(links) >= 3, "Missing announcement links.")
+            else:
+                require(
+                    any(
+                        url and url.startswith(("https://www.python.org/", "https://peps.python.org/"))
+                        for url in links
+                    ),
+                    "Missing official source link.",
+                )
+        print(
+            case,
+            mode,
+            "seconds",
+            round(seconds, 3),
+            "bytes",
+            len(result.content),
+            "events",
+            len(events),
+            "observed actions",
+            len(actions),
+            "events with query",
+            len(details),
+            flush=True,
+        )
+    if args.application_key:
+        require(queries, "Provider supplied no replayable query terms.")
+        if evidence and features.get("structured_results"):
+            require(received, "Qualified provider returned no usable results across the checks.")
+    else:
+        request("POST", "harness/sessions/" + cid + "/stop")
+    print("Verified one-request research and same-conversation disablement. Retained conversation", cid)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, choices=sorted([*ROUTES, CODEX_DEFAULT_IMAGE]))
@@ -280,7 +555,24 @@ def main():
         "--second-profile",
         help="Named same-owner harness-client profile for independent approval and download",
     )
+    p.add_argument(
+        "--search", choices=("live", "cached"), help="Check native search and disabled worker replacement"
+    )
+    p.add_argument("--expected-version")
+    p.add_argument("--expected-date")
+    p.add_argument(
+        "--evidence",
+        action="store_true",
+        help="Check inline evidence and replay with five application-key turns including quantum research",
+    )
+    p.add_argument(
+        "--application-key",
+        action="store_true",
+        help="Use the configured application credential for the four-turn live search check",
+    )
     args = p.parse_args()
+    require(not args.evidence or args.application_key, "Use --evidence with --application-key.")
+    require(not args.application_key or args.search == "live", "Use --application-key with --search live.")
     route = IMAGE if args.model == CODEX_DEFAULT_IMAGE else args.model
     require(not args.workspace or route != IMAGE, "Choose a text route for workspace checks.")
     require(not args.steering or route != IMAGE, "Choose a text route for steering checks.")
@@ -302,6 +594,12 @@ def main():
             any(v["id"] == route for v in capabilities["models"]),
             "The chosen route has no qualification.",
         )
+        if args.search:
+            require(
+                not args.workspace and not args.steering and route != IMAGE,
+                "Use a separate text search check.",
+            )
+            return search_test(request, next(v for v in capabilities["models"] if v["id"] == route), args)
         if args.steering:
             steering_test(api, request, next(v for v in capabilities["models"] if v["id"] == route))
         key = {"Idempotency-Key": str(uuid.uuid4())}

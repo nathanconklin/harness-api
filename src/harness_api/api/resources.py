@@ -8,6 +8,7 @@ from fastapi.responses import StreamingResponse
 from starlette.datastructures import UploadFile
 
 from ..common import Fault, encode, fields, found, parse, require
+from ..search.evidence import PUBLIC_EVENTS, expanded, project
 from ..security import check_content
 from ..services import portable as portability
 from ..services.files import info, safe
@@ -289,6 +290,23 @@ async def run(rid: str, request: Request):
     view = public_run(record)
     if w.application:
         view = {k: record[k] for k in ("id", "conversation_id", "status", "mode")}
+        if record.get("session_mode"):
+            view["session_mode"] = record["session_mode"]
+        if record.get("error", {}).get("code") == "session_capacity":
+            view["error"] = record["error"]
+    if record.get("web_search"):
+        view["web_search"] = record["web_search"]
+    if "include" in request.query_params:
+        require(request.query_params.getlist("include") == ["web_search.sources"], param="include")
+        require(
+            "search:sources:read" in w.policy.scopes,
+            403,
+            "search_evidence_forbidden",
+            "Source access denied.",
+        )
+        after = request.query_params.get("after", "0")
+        require(after.isascii() and after.isdigit() and len(after) <= 18, param="after")
+        view["sources"] = expanded(svc.db, record, int(after))
     view["steering"] = svc.steering.snapshot(w, record)
     return view
 
@@ -410,6 +428,8 @@ async def interact(iid: str, action: str, request: Request):
         return item
     require((action, item["kind"]) in (("answer", "question"), ("decision", "permission")), param="action")
     result = svc.reply(w, iid, data, version(request), key(request))
+    if result.get("cancelled"):
+        await svc.sessions.finish_visual(result["cid"], result["rid"])
     return dict(
         interaction_id=iid,
         status="resolved",
@@ -465,8 +485,16 @@ async def events(cid: str, request: Request):
     rid = history_filter(svc, w, cid, request)
 
     def read(offset):
+        current = svc.auth.current(w.kid)
         batch = db.events(cid, offset, rid=rid)
         for event in batch:
+            if event["type"].startswith(PUBLIC_EVENTS):
+                record = db.run(event["run_id"])
+                if record["model"] not in current.policy.allowed_routes:
+                    event["data"] = {}
+                else:
+                    project(db, current, event)
+                continue
             if w.application and not event["type"].startswith(
                 ("run.", "turn.steering_", "steering.", "activity.", "text.")
             ):
@@ -657,7 +685,7 @@ async def export(cid: str, request: Request):
     require(version(request, c["rev"]) == c["rev"], 409, "revision_conflict", "Reload conversation.")
     svc.db.verify_checkpoint(cid)
     return Response(
-        svc.files.archive(c, portable),
+        svc.files.archive(c, portable, include_sources="search:sources:read" in w.policy.scopes),
         media_type="application/zip",
         headers={"Content-Disposition": "attachment"},
     )
@@ -707,4 +735,7 @@ async def restore(request: Request):
 @router.get("/harness/conversations/{cid}/imported")
 async def imported(cid: str, request: Request):
     svc, w = context(request, "conversations:read")
-    return svc.db.conv(cid, w.owner).get("imported", {"runs": [], "events": [], "pending": []})
+    result = svc.db.conversation_for(w, cid).get("imported", {"runs": [], "events": [], "pending": []})
+    if "search:sources:read" not in w.policy.scopes:
+        result.pop("research", None)
+    return result

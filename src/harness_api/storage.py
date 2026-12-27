@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .common import Fault, digest, encode, found, require, uid
 
+SCHEMA_VERSION = 6
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS instance(name TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE);
@@ -49,7 +50,46 @@ CREATE TABLE IF NOT EXISTS steering_instructions(
     anchor TEXT, UNIQUE(cid,received_seq));
 CREATE INDEX IF NOT EXISTS steering_run ON steering_instructions(rid,received_seq);
 CREATE INDEX IF NOT EXISTS steering_pending ON steering_instructions(status,turn_token);
-PRAGMA user_version=3;
+CREATE TABLE IF NOT EXISTS search_turns(
+    id TEXT PRIMARY KEY, rid TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    dispatch_id TEXT, generation INTEGER, native_turn TEXT, policy TEXT NOT NULL, state TEXT NOT NULL,
+    created REAL NOT NULL, UNIQUE(rid,generation,native_turn));
+CREATE TABLE IF NOT EXISTS search_actions(
+    id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES search_turns(id) ON DELETE CASCADE,
+    provider_id TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL,
+    started REAL, ended REAL, query TEXT, UNIQUE(turn_id,provider_id));
+CREATE TABLE IF NOT EXISTS search_sources(
+    id TEXT PRIMARY KEY, cid TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    url TEXT NOT NULL, title TEXT, UNIQUE(cid,url));
+CREATE TABLE IF NOT EXISTS search_action_sources(
+    turn_id TEXT NOT NULL REFERENCES search_turns(id) ON DELETE CASCADE,
+    action_id TEXT REFERENCES search_actions(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL REFERENCES search_sources(id) ON DELETE CASCADE,
+    relation TEXT NOT NULL, rank INTEGER, seq INTEGER NOT NULL, observed REAL NOT NULL,
+    PRIMARY KEY(turn_id,seq));
+CREATE INDEX IF NOT EXISTS search_source_edges ON search_action_sources(source_id);
+CREATE INDEX IF NOT EXISTS search_turns_by_age ON search_turns(created,state);
+CREATE INDEX IF NOT EXISTS events_by_run ON events(rid,ts);
+CREATE TABLE IF NOT EXISTS search_citations(
+    id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES search_turns(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL REFERENCES search_sources(id) ON DELETE CASCADE,
+    output_id TEXT NOT NULL, text_digest TEXT NOT NULL, start_index INTEGER, end_index INTEGER, seq INTEGER);
+CREATE TABLE IF NOT EXISTS search_event_details(
+    cid TEXT NOT NULL, seq INTEGER NOT NULL, expires REAL NOT NULL, query TEXT, url TEXT,
+    turn_id TEXT NOT NULL REFERENCES search_turns(id) ON DELETE CASCADE,
+    PRIMARY KEY(cid,seq), FOREIGN KEY(cid,seq) REFERENCES events(cid,seq) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS search_detail_expiry ON search_event_details(expires);
+CREATE TABLE IF NOT EXISTS search_result_details(
+    cid TEXT NOT NULL, seq INTEGER NOT NULL, expires REAL NOT NULL,
+    turn_id TEXT NOT NULL REFERENCES search_turns(id) ON DELETE CASCADE,
+    action_id TEXT NOT NULL REFERENCES search_actions(id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL, relation TEXT NOT NULL, url TEXT NOT NULL,
+    position INTEGER, rank INTEGER, title TEXT, snippet TEXT, ref_id TEXT,
+    PRIMARY KEY(cid,seq), FOREIGN KEY(cid,seq) REFERENCES events(cid,seq) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS result_expiry ON search_result_details(expires);
+CREATE INDEX IF NOT EXISTS result_targets ON search_result_details(cid,url,turn_id);
+CREATE INDEX IF NOT EXISTS result_actions ON search_result_details(action_id);
+CREATE INDEX IF NOT EXISTS result_turns ON search_result_details(turn_id,seq);
 """
 
 
@@ -112,9 +152,54 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.sql("PRAGMA foreign_keys=ON")
         self.sql("PRAGMA synchronous=EXTRA")
-        if self.sql("PRAGMA user_version").fetchone()[0] > 3:
+        previous = self.sql("PRAGMA user_version").fetchone()[0]
+        if previous > SCHEMA_VERSION:
             raise ValueError("Database is newer than this service")
-        self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
+        self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        try:
+            if previous == 4:
+                # Move only previously visible queries, preserving their original event time.
+                if settings.web_search.retain_queries:
+                    self.sql(
+                        """INSERT OR IGNORE INTO search_event_details(cid,seq,expires,query,turn_id)
+                           SELECT e.cid,e.seq,e.ts+?,a.query,a.turn_id FROM events e
+                           JOIN search_actions a ON a.id=json_extract(e.data,'$.search_id')
+                           JOIN search_turns t ON t.id=a.turn_id AND t.rid=e.rid
+                           WHERE e.kind='web_search.started' AND a.query IS NOT NULL""",
+                        settings.search_detail_days * 86400,
+                    )
+                self.sql("UPDATE search_actions SET query=NULL WHERE query IS NOT NULL")
+            self.sql(f"PRAGMA user_version={SCHEMA_VERSION}")
+            self.expire_search_details(startup=True)
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            self.close()
+            raise
+
+    def expire_search_details(self, startup=False):
+        if startup:
+            # Tightening retention takes effect before reads. Never extend an existing deadline.
+            days = self.settings.search_detail_days or 0
+            self.sql(
+                """UPDATE search_event_details AS d SET expires=min(expires,
+                   (SELECT ts FROM events WHERE cid=d.cid AND seq=d.seq)+?)""",
+                days * 86400,
+            )
+            if not self.settings.web_search.retain_queries:
+                self.sql("UPDATE search_event_details SET query=NULL WHERE query IS NOT NULL")
+            if not self.settings.web_search.detail_retention_days:
+                self.sql("UPDATE search_event_details SET url=NULL WHERE url IS NOT NULL")
+                self.sql("DELETE FROM search_result_details")
+            else:
+                self.sql(
+                    """UPDATE search_result_details AS d SET expires=min(expires,
+                       (SELECT ts FROM events WHERE cid=d.cid AND seq=d.seq)+?)""",
+                    days * 86400,
+                )
+            self.sql("DELETE FROM search_event_details WHERE url IS NULL AND query IS NULL")
+        self.sql("DELETE FROM search_event_details WHERE expires<=?", self.clock.now())
+        self.sql("DELETE FROM search_result_details WHERE expires<=?", self.clock.now())
 
     def close(self):
         self.db.close()

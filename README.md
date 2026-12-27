@@ -8,6 +8,16 @@ Its interfaces fall into two categories: established OpenAI-compatible APIs for 
 
 Clients can use normal chat without invoking `/plan` or `/goal`. Normal chat still runs through the underlying harness rather than directly against a foundation model.
 
+### Optional web research
+
+A chatbot can request current information in one Chat Completions or Responses request. Add `"harness": {"web_search": {"mode": "live", "usage": "auto"}}` to the JSON body. Codex decides when to search and can return links inline. Search never requires a client tool callback. A following turn can select `"mode": "disabled"` on the same conversation.
+
+Search stays off on upgrade. An administrator must [authorize and qualify native search](docs/operations.md#qualify-native-web-search) on the isolated Codex App Server text route. The existing provider connection can disclose query text and consume quota. Optional search-detail retention supports authorized replay without changing conversation retention. See [client examples, capability limits and event replay](docs/api.md#web-research).
+
+To display research alongside a streaming answer, send `X-Harness-Search-Evidence: true` with `"stream": true` on Chat Completions. The [one-request Python example](examples/chatbot/search_evidence.py) separates answer text from [search events and returned sources](docs/api.md#evidence-and-reconnect). Search results and page reads have separate confirmation states. Missing evidence stays unknown.
+
+The [existing chatbot](docs/api.md#chatbot-compatibility) can use the same private `HARNESS_API_KEY` for chat, research, document tools and image generation. Plain application calls inherit the installation's authorized search default. Send an explicit opt-out to prevent search. Assistant answers preserve ordinary article IDs and section links, including `?id=42#summary`.
+
 ## 2. OpenAI Compatibility Layer
 
 These API families originate with OpenAI; they are not inventions of the Harness API project. Chat Completions in particular is a widely adopted de facto industry convention, rather than a formal interoperability standard.
@@ -221,6 +231,8 @@ harness-client dashboard pair
 The first opens a separate client for an already running API. Quitting that client leaves the API running. Every interactive terminal dashboard displays a single-use code that refreshes after use or five minutes. The second command replaces the current code immediately. Keep the terminal private and the API key in your client.
 
 Both views show running terminals, work in progress, idle time remaining, paused and waiting tasks, recent starts and stops, and a 30-minute activity band. A paused task can outlast its terminal. Select a row to inspect it and confirm permitted controls. The [dashboard guide](docs/dashboard.md) covers device access, keyboard shortcuts and read-only standalone sessions.
+
+The default [session limits](docs/operations.md#session-capacity) allow 20 resident workers and two simultaneous executions. Two slots are reserved for [single-use visual workflows](docs/api.md#single-use-visual-workflows). A chatbot can mark both prompt preparation and image generation with `X-Harness-Session-Mode: visual-once` to release each worker automatically and keep the saved results.
 
 ### Use a real Codex CLI
 

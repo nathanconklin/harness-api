@@ -218,14 +218,14 @@ class Files:
             c["workspace_version"] += 1
         return [dict(row) for row in written]
 
-    def archive(self, c, portable=False):
+    def archive(self, c, portable=False, *, include_sources=False):
         output = io.BytesIO()
         size = 0
         with zipfile.ZipFile(output, "w") as z:
             if portable:
                 from .portable import snapshot
 
-                manifest = snapshot(self.db, c)
+                manifest = snapshot(self.db, c, include_sources=include_sources)
                 records = encode(manifest).encode()
                 require(len(records) <= self.limits.max_upload, 413, "export_limit", "Manifest too large.")
                 clean_bytes(records)

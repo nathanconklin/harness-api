@@ -127,7 +127,10 @@ def test_application_steer_and_limited_replay(env, monkeypatch):
                 await ready.wait()
             rid = svc.db.pending(cid)[0]["id"]
             view = (await api.client.get(RUN + rid, headers=app)).json()
-            assert set(view) == {"id", "status", "conversation_id", "mode", "steering"}
+            assert set(view) == {"id", "status", "conversation_id", "mode", "steering", "web_search"}
+            assert (
+                view["web_search"]["mode"] == "disabled" and "worker_fingerprint" not in view["web_search"]
+            )
             token = view["steering"]["active_turn_id"]
             res = await api.client.post(
                 RUN + rid + "/steer", headers=app | headers(token), json={"message": "Explain."}
@@ -347,7 +350,7 @@ def test_upgrade_sqlite_v2_keeps_existing_conversation(deployment):
     finally:
         db.close()
     with gateway(deployment) as (api, svc, _, _):
-        assert svc.db.sql("PRAGMA user_version").fetchone()[0] == 3
+        assert svc.db.sql("PRAGMA user_version").fetchone()[0] == 6
         assert svc.db.conv(cid)["metadata"] == {"project": "original"}
         assert api.get(CONV + cid + "/steering").json()["data"] == []
         rid = api.post(CONV + cid + "/runs", json={"input": "[hold]"}).json()["id"]

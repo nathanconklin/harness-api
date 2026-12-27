@@ -50,8 +50,9 @@ Keep `X-Harness-Conversation-Id` and `X-Harness-Run-Id` from inference response 
 import os
 from openai import OpenAI
 
-client = OpenAI(base_url=os.environ["HARNESS_BASE_URL"],
-                api_key=os.environ["HARNESS_API_KEY"], max_retries=0)
+client = OpenAI(
+    base_url=os.environ["HARNESS_BASE_URL"], api_key=os.environ["HARNESS_API_KEY"], max_retries=0
+)
 file = client.files.create(file=open("project.zip", "rb"), purpose="user_data")
 first = client.responses.with_raw_response.create(
     model="harness-api-codex",
@@ -70,9 +71,11 @@ Use `harness.underlying_model` or `X-Harness-Underlying-Model`. Use `reasoning_e
 
 ```python
 stream = client.chat.completions.create(
-    model="harness-api-codex", stream=True,
+    model="harness-api-codex",
+    stream=True,
     messages=[{"role": "user", "content": "Review the last decision."}],
-    reasoning_effort="high", extra_headers={"X-Harness-Conversation-Id": cid},
+    reasoning_effort="high",
+    extra_headers={"X-Harness-Conversation-Id": cid},
     extra_body={"harness": {"underlying_model": os.environ["HARNESS_UNDERLYING_MODEL"]}},
 )
 for part in stream:
@@ -84,7 +87,7 @@ Run this on an idle conversation. The next independent invocation uses configure
 
 ### Public activity and final answers
 
-Chat streams send confirmed public updates through `choices[0].delta.reasoning_content` as they arrive. The last update contains the completed answer. The same answer appears once in `delta.content`, followed by the finish reason and `[DONE]`. Render the two fields separately. Clients interested only in the answer can keep reading `content` as shown above. Non-streaming Chat exposes `message.reasoning_content` and `message.content`.
+Chat streams send confirmed public updates through `choices[0].delta.reasoning_content` as they arrive. On ordinary non-search turns the last update also contains the completed answer. On search-enabled turns public progress excludes the final answer. The answer appears once in `delta.content`, followed by the finish reason and `[DONE]`. Render the two fields separately. Clients interested only in the answer can keep reading `content` as shown above. Non-streaming Chat exposes `message.reasoning_content` and `message.content`.
 
 Updates include confirmed dispatch, public progress sent through the CLI tool, and broker activity. Raw screen frames, diagnostics and private reasoning are excluded. The CLI may emit no intermediate progress messages. Responses streams use standard final output events. Send `X-Harness-Activity: true` for additional `harness.activity.delta` events. The conversation event log uses `activity.delta` and `text.delta` for replay.
 
@@ -195,7 +198,75 @@ A changed snapshot triggers 409 and requires a new review. An uncertain image di
 | POST `/harness/sessions/{cid}/stop` | `harness-client stop '<cid>'` |
 | POST `/harness/sessions/{cid}/restart` | `harness-client restart '<cid>'` |
 
-POSTs settle synchronously and return the same status shape as detail. Include an idempotency key on retries, especially restart. Busy or queued work conflicts with stop and restart. Cancel a run separately. A stopped session has null session ID, deadline and remaining seconds. An idle worker stops 1,800 seconds after acceptance, including when waiting only for an interaction. No-op starts, duplicate submissions and GETs do not renew it. If the deadline passes during active work, status reports zero and deferred shutdown. Renewals invalidate old timers. A replacement worker never replays a prior command merely because it was restarted.
+POSTs settle synchronously and return the same status shape as detail. Include an idempotency key on retries, especially restart. Busy or queued work conflicts with stop and restart. Cancel a run separately. A stopped session has null session ID, deadline and remaining seconds. An ordinary idle worker expires 1,800 seconds after acceptance, including when waiting only for an interaction. [Capacity pressure](operations.md#session-capacity) can release an eligible idle worker earlier. No-op starts, duplicate submissions and GETs do not renew it. If the deadline passes during active work, status reports zero and deferred shutdown. Renewals invalidate old timers. A replacement worker never replays a prior command merely because it was restarted.
+
+### Single-use visual workflows
+
+Use the existing bearer key and verified HTTPS connection. Check `GET /v1/harness/capabilities` for `session_management.visual_once` and `visual_once` on the selected model. Older gateways may ignore an unfamiliar header. Enable this option only on a supporting Harness provider.
+
+1. Send ordinary chat, research, document tasks and other nonvisual text requests exactly as before.
+2. For **Thought (Visual)** prompt preparation, add the header below to the fresh text request, including a fresh correction attempt. Read the text from `choices[0].delta.content` across the stream. Stop on a structured error. Only a completed prompt should reach image generation.
+3. Use that prompt in a separate fresh image request with the same mode and a different idempotency key. Decode the returned `data[0].b64_json`. Leave ARC and all other providers unchanged.
+
+```http
+POST /v1/chat/completions HTTP/1.1
+Host: localhost:9443
+Authorization: Bearer <existing-key>
+Content-Type: application/json
+X-Harness-Session-Mode: visual-once
+Idempotency-Key: visual-63b284-prompt
+
+{"model":"harness-api-codex","messages":[{"role":"user","content":"Write only a short illustration prompt for a red fox in an autumn forest."}],"features":{"web_search":false},"params":{"function_calling":"native"},"tool_ids":[],"stream":true}
+```
+
+```http
+POST /v1/images/generations HTTP/1.1
+Host: localhost:9443
+Authorization: Bearer <existing-key>
+Content-Type: application/json
+X-Harness-Session-Mode: visual-once
+Idempotency-Key: visual-63b284-image
+
+{"model":"harness-api-codex-image","prompt":"A red fox in an autumn forest, soft watercolor.","n":1,"size":"1024x1024","quality":"auto","output_format":"png","stream":false}
+```
+
+Generate unique keys per operation. The image prompt above illustrates the substitution. The same header also works on `POST /v1/responses` for a new normal text request. Omit `X-Harness-Conversation-Id`, `harness.conversation_id`, `conversation` and `previous_response_id`, even if null. Do not use the header on plan, goal, native run, interaction or tool-result requests. The mode grants no extra model, tool, file or web permissions. Unmarked calls, including images, follow the ordinary session policy.
+
+Accepted marked requests echo `X-Harness-Session-Mode: visual-once`. Save the returned conversation and run IDs for diagnostics. Each stage owns its own conversation. On completion, failure or cancellation the gateway releases the worker and retains existing outputs, history, artifacts and search evidence under their usual retention rules. A disconnect alone does not cancel a run. Pending questions, permission requests and tool calls keep the worker through its idle deadline. Send the usual reply **without** the mode header. It continues the same run and inherits cleanup. Existing process limits and recovery rules still apply.
+
+#### Capacity errors and Retry
+
+Check for `error.code == "session_capacity"` before generic rate-limit or connection handling. An ordinary request can reach its limit while two visual slots are free. A visual request can fail when all eligible slots are in use. The non-streaming response uses HTTP 429.
+
+```json
+{"error":{"type":"rate_limit_error","code":"session_capacity","param":null,"message":"No visual workflow session is available. Wait for an active request to finish, then retry.","capacity":{"pool":"visual","reason":"visual_capacity_exhausted","retryable":true}}}
+```
+
+After streaming starts, HTTP may already be 200. Chat sends a final SSE frame with the same top-level `error` and ends without `[DONE]`. Responses sends `response.failed` with `response.error`. Check each frame before interpreting deltas or handling an unexpected stream end.
+
+```text
+data: {"error":{"type":"rate_limit_error","code":"session_capacity","param":null,"message":"No ordinary session is available. Wait for a session to finish or close an idle session, then retry.","capacity":{"pool":"ordinary","reason":"ordinary_capacity_exhausted","retryable":true}}}
+
+```
+
+Show the capacity message and keep **Retry** available for the failed stage. For example, the chatbot can handle this in its Harness stream parser before the disconnect handler, and in its image gateway before generic HTTP 429 handling. Keep an already prepared prompt if only image generation failed. Do not suggest a VPN change.
+
+* After a definite capacity refusal, wait for capacity and use a **new** key for a user-initiated retry. The old key replays the refusal. Only verified pre-dispatch capacity refusals are excluded from the daily image count.
+* After a timeout or lost response, retry the **identical** request with its original key, body and mode to recover the recorded outcome. Changing the mode with that key conflicts (409). Never automatically repeat an uncertain image generation with a fresh key.
+
+#### Developer handoff for Thought (Visual)
+
+The following changes belong in the chatbot project. Select the provider independently for each stage so a mixed-provider workflow still works.
+
+| Chatbot location | Integration change |
+| --- | --- |
+| `src/services/image_prompt.py` · `ImagePromptPreparer.prepare` | Pass a keyword-only `visual_once=True` to `stream_payload` for Harness prompt preparation and its correction attempt. Keep the current payload, including the web opt-out. Let the capacity error pass through the prompt error mapping. |
+| `src/services/provider_gateway.py` · `ProviderGateway.stream_payload` | Default the new flag to false. Set the header on this request only when `profile.is_harness and visual_once`. Never put it on a shared client. Check a bounded Harness HTTP error body for the capacity code before generic 429 handling. |
+| `src/services/harness_chat.py` · `harness_stream` | Recognize a capacity frame before the generic stream-interruption exception. Propagate a dedicated error through the gateway. Never turn it into a disconnect, and never generate an image from partial prompt text. |
+| `src/api/openai_images.py` · `OpenAIImageGateway._request` | Set the header on Harness generation POSTs only, next to the idempotency key. Leave discovery GETs unchanged. Check bounded JSON for the capacity code before the generic Harness rate-limit mapping. |
+| `src/services/thought_visual.py` and `src/web/src/thoughtVisual/types.ts` | Carry a stable error code through the saved job and map it to a local message such as “Harness image sessions are busy. Wait for a request to finish, then select Retry.” Keep Retry available. Avoid storing upstream error bodies or credentials. |
+
+Test header presence on both visual stages, correction attempts, mixed providers, unmarked ordinary Harness requests, and absence on all ARC requests. Simulate HTTP 429, an SSE error after HTTP 200, an unrelated rate limit, and a successful Retry. Assert that a failed prompt stage makes zero image calls and that a capacity error never suggests a connection or VPN problem.
 
 ## Images and the existing chatbot
 
@@ -212,7 +283,7 @@ png = base64.b64decode(result.data[0].b64_json, validate=True)
 
 POST `/images/generations` with a nonempty prompt. Allow one opaque PNG, `size=auto` or `1024x1024`, `quality=auto`, `stream=false`. Explicit 1024 square output fits and pads on white as needed. Unsupported formats, compression, partial images, image edits, image reasoning overrides and the Responses image generation tool are rejected. Harness requires a matching Codex turn and one new, complete image in the active session’s private output directory. The gateway validates and stores it under `artifacts/<run_id>/image-1.png`, then returns `created` and `data[0].b64_json`. In simulation this is a deterministic blue test image. Retry identical requests with the same idempotency key to retrieve the existing result.
 
-The [chatbot registry example](../examples/chatbot/registry.env.example) is for server-side configuration only. Merge IDs with the existing lists and choose defaults intentionally. Use a separate key with the chatbot policy. Keep TLS verification enabled and legacy search disabled. Merge the DNS name into ALLOWED_PROVIDER_HOSTS. Qualify the configured reasoning effort, tokenizer, client tools and image route first. The Chat bridge accepts native function calling for document_search, document_read and python_analysis. The trusted client executes the requested tool and submits its actual result with the original assistant call. The gateway does not run browser-supplied Python. Browser and adjacent application integration still require an end-to-end check.
+The [chatbot registry example](../examples/chatbot/registry.env.example) is for server-side configuration only. On the private listener, set both the text and image API key fields to the existing application key. A separate enrolled chatbot key remains available for independently restricted access. Merge IDs with the existing lists, add the DNS name to `ALLOWED_PROVIDER_HOSTS` and keep TLS verification enabled. Qualify the configured reasoning effort, tokenizer, client tools and image route first. The trusted chatbot executes `document_search`, `document_read` and `python_analysis` and submits the actual result with the original assistant call. The gateway does not run browser-supplied Python.
 
 ## Connection profiles and bookmarks
 
@@ -234,3 +305,134 @@ harness-client --profile home conversations
 The client stores URLs, file paths and bookmarks in `client.json` in the platform data directory. Named profiles use a separate OS keyring entry per name and URL. They ignore ambient bearer and certificate variables. Set `HARNESS_PROFILE` to select a profile by default. List saved entries with `profiles` and `bookmarks`. For a reviewed public deployment add `--cert /path/to/device.pem --private-key /path/to/device.key` to `profile`. Windows clients can supply Windows paths.
 
 `watch` stops when a run finishes or needs attention. Use `ack <interaction_id>` to mark delivery, `answer` or `decide` to continue and `revoke-grants '@project'` to clear stored approvals for broker operations. Use `inspect <file_id>` for text preview or `attach '@project' <file_id> --text` for a text copy. Use `archive '@project' --output work.zip` for the workspace, `export '@project' --output project.zip` for a portable project, `import project.zip` to restore it and `imported <new_conversation_id>` for prior progress.
+
+## Web research
+
+Use the existing bearer key, TLS connection and text model. No search account, browser extension or search-result submission is required. Check `GET /v1/harness/capabilities` for the authenticated model's `web_search` and `underlying_models[].web_search.variants`. Each variant lists a qualified source mode, run mode, effort, observation level and supported response contracts. The canonical Codex text model is `harness-api-codex`.
+
+The following smoke tests each issue one inference request. Set `HARNESS_BASE_URL` to the trusted HTTPS base ending in `/v1`. For the asynchronous native route use an enrolled device key and an existing conversation.
+
+```bash
+curl --fail-with-body "$HARNESS_BASE_URL/chat/completions" \
+  -H "Authorization: Bearer $HARNESS_API_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"harness-api-codex","messages":[{"role":"user","content":"Check the latest Python release. Link the primary source."}],"harness":{"web_search":{"execution":"native","mode":"live","usage":"auto"}}}'
+
+curl --fail-with-body --no-buffer "$HARNESS_BASE_URL/responses" \
+  -H "Authorization: Bearer $HARNESS_API_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"harness-api-codex","input":"Research current Python release notes and cite sources.","stream":true,"harness":{"web_search":{"mode":"live"}}}'
+
+curl --fail-with-body "$HARNESS_BASE_URL/harness/conversations/$CID/runs" \
+  -H "Authorization: Bearer $DEVICE_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"harness-api-codex","mode":"plan","input":"Research a Python upgrade. Include dated sources.","harness":{"web_search":{"mode":"live"}}}'
+```
+
+Keep the original conversation and run response headers. Reuse the same `Idempotency-Key` for an identical retry. Set `stream:true` on either inference interface for SSE. A native run returns 202 and uses the existing conversation event stream. For goals supply the approved `plan_id` and `plan_revision` with `mode:goal`. The approved plan records the research ceiling and source references. A plan without research authority cannot enable it during execution.
+
+### Selecting a policy
+
+| Request | Meaning |
+| --- | --- |
+| No extension | Use authorized automatic mode when qualified. Otherwise ordinary inference continues with disabled search |
+| `{"harness":{"web_search":{"mode":"disabled"}}}` | Prevent new native search, even after a live turn |
+| `{"harness":{"web_search":{"mode":"cached"}}}` | Request provider-indexed content. Provider communication is still possible |
+| `{"harness":{"web_search":{"mode":"live"}}}` | Permit current retrieval. Individual results may be older |
+| `usage:auto` | Codex decides whether and how often to search |
+| `usage:required` or Chat `web_search_options:{}` | Requires verified execution. Unavailable with the current transport |
+| `tool_choice:none` | Disable default search. Combining it with tool declarations is invalid |
+
+An explicitly enabled search requires authorization and qualification. The server never silently substitutes another source mode, model or provider. The response headers `X-Harness-Web-Search-Mode`, `-Execution`, `-Usage`, `-Observability` and `-Reason` describe admission. Only observed events provide execution evidence. Reusing an old link does not demonstrate current retrieval.
+
+The Responses built-in `{"type":"web_search"}` and optional boolean `external_web_access` require `standard_calls`. A false value selects cached access. Complete source inclusion via `include:["web_search_call.action.sources"]` additionally requires `complete_sources` and the source-read scope. The pinned App Server may expose individual results without guaranteeing completeness or standard call semantics. Use the extension above for that transport. Forced search, domain filters, location, result budgets and standalone URL reading are unavailable. Search declarations remain separate from authorized function calls. Planning continues to reject client functions.
+
+### Chatbot compatibility
+
+Chat Completions accepts the existing chatbot format with either the private application key or an enrolled `chatbot: true` key. Each key retains its own permissions and history access. Set these registry values after [operator authorization](operations.md#qualify-native-web-search). If the client specifies a reasoning effort, use one that passed search qualification for that mode. For example, select `xhigh` if discovery lists only `xhigh` under live variants.
+
+```dotenv
+TEXT_MODEL_LOCAL_HARNESS_CODEX_SEARCH_MODE=auto
+TEXT_MODEL_LOCAL_HARNESS_CODEX_TOOL_ALLOWLIST=server:websearch
+```
+
+| Request | Search behavior |
+| --- | --- |
+| `tool_ids:["server:websearch"]` or `features.web_search=true` | Request the authorized default mode |
+| `features.web_search=false` | Disable search, including during image-prompt preparation |
+| Native function calling with the three document and analysis tools alone | Disable search unless explicitly enabled |
+| Native function calling with the five research tools | Request server-side research |
+| Plain request with no chatbot fields or search extension | Application key inherits the authorized automatic default. Dedicated chatbot key defaults to disabled |
+
+The gateway recognizes `params`, `features` and `tool_ids` on these Chat requests. Matching declarations may be combined. Contradictions fail before dispatch. The chatbot can omit all three fields when its ordinary search setting is off. **Omission cannot communicate an opt-out with the application key.** Use `harness.web_search.mode=disabled`, explicit false, a restricted server policy or the dedicated chatbot key when search must stay off. Ordinary application requests keep their general client functions.
+
+Research mode may send `params.function_calling=native` plus the established five function schemas. The gateway consumes the exact web_search and read_url pair as an advertisement of optional provider research capabilities. No separate grant is needed for document-derived queries. This does not implement arbitrary page reads, offset extraction or find operations. The three remaining document and analysis functions use their existing client bridge. Finishing with an empty tool list and explicit false narrows the worker at the tool-result boundary. The legacy nested search callback protocol remains unsupported. The adjacent research UI may still warn about missing callback evidence. Ordinary chat can render the inline answer directly.
+
+### Evidence and reconnect
+
+For a research panel, a trusted backend can opt into evidence on **the same Chat Completions stream**. The [Python example](../examples/chatbot/search_evidence.py) consumes one request. Keep the application key out of browser code.
+
+```bash
+curl --fail-with-body --no-buffer "$HARNESS_BASE_URL/chat/completions" \
+  -H "Authorization: Bearer $HARNESS_API_KEY" -H "Content-Type: application/json" \
+  -H "X-Harness-Search-Evidence: true" \
+  -d '{"model":"harness-api-codex","stream":true,"tool_ids":["server:websearch"],"messages":[{"role":"user","content":"Research the latest developments in quantum computing and compare three recent announcements."}]}'
+```
+
+Read `X-Harness-Conversation-Id` and `X-Harness-Run-Id` from the response. Render only `choices[].delta.content` as answer text. Evidence chunks have an empty delta and carry the native event at `harness.event`. Omit the header for ordinary streams. The opt-in requires `stream:true`, conversation read and source read. Invalid use returns 400 and missing permission returns 403. Keep the same header when retrying with an idempotency key. Responses and native runs use the event endpoint below.
+
+An illustrative chunk with a returned source follows.
+
+```text
+data: {"id":"chatcmpl_example","object":"chat.completion.chunk","model":"harness-api-codex","created":1798156800,"choices":[{"index":0,"delta":{},"finish_reason":null}],"harness":{"event":{"id":44,"type":"source.discovered","conversation_id":"conv_example","run_id":"run_example","created_at":1798156801,"data":{"turn_id":"research_example","output_id":"resp_example","search_id":"ws_gateway_example","adapter":"codex-app-server","mode":"live","provenance":"provider_result","details":"retained","source_id":"source_example","position":1,"url":"https://www.python.org/downloads/","title":"Download Python","snippet":"Download the latest version of Python","expires_at":1800748801}}}}
+```
+
+Check the model's `web_search.evidence` in `GET /v1/harness/capabilities` for default availability, `inline_chat_events`, `source_details` and `detail_retention_days`. Inspect `web_search.variants[].evidence` for the specific effort, mode and run mode. The flags `structured_results`, `result_titles`, `result_snippets`, `search_retrieval_confirmation`, `page_access_confirmation` and `page_extraction_confirmation` describe qualified capabilities. Any one action may have fewer fields.
+
+Deduplicate replay by conversation and event ID. Group results by run, `turn_id` and `search_id`. A native `source.discovered` precedes the matching completion. Preserve each occurrence and the one-based `position`, including gaps. Optional `rank` and `ref_id` come from the provider. Identical returned URLs share a `source_id` within a run while retained. Render all fields as untrusted text. An opened URL request has relation `requested` in the source list. Require `web_page.opened` for verified page access. Do not infer a read or citation from matching URLs.
+
+For an inline Markdown link, `source.mentioned` records the destination once even if the label repeats the URL. A label alone cannot establish which site the link points to. An observed search action and a mentioned link are separate pieces of evidence.
+
+Public answer links retain ordinary query parameters and fragments such as `https://example.org/article?id=42#summary`, including when automatic search observes no actions. Search-enabled plain-text answers remove the entire query and fragment when a recognized credential or signature is present. Permanent research metadata groups sources by base URL. With finite detail collection enabled, event replay and authorized expanded sources include safe targets until expiry. Distinguish targets by their full URL within a shared source ID. The gateway omits ambiguous citation annotations. Use the answer text for navigation and the events for evidence of retrieval.
+
+```bash
+curl --fail-with-body "$HARNESS_BASE_URL/harness/runs/$RID" -H "Authorization: Bearer $DEVICE_KEY"
+curl --fail-with-body "$HARNESS_BASE_URL/harness/runs/$RID?include=web_search.sources&after=0" -H "Authorization: Bearer $DEVICE_KEY"
+curl --no-buffer "$HARNESS_BASE_URL/harness/conversations/$CID/events?run_id=$RID" \
+  -H "Authorization: Bearer $DEVICE_KEY" -H "Last-Event-ID: 42"
+```
+
+The `sources.data` page returns at most 50 edges with an optional `sources.next_cursor`. Pass it as `after`. Conversation events also accept `after` or `poll=true`. A replay gap returns 410. The shared application key must specify its own run ID. An administrator can enable `application_source_details` for those runs. Enrolled devices need `search:sources:read` and ordinary access to the run. After expiry, returned sources and requested page targets disappear from the source list. Their activity remains in the timeline with `details:expired` or `restricted` according to access. Replays never dispatch work.
+
+Check `web_search.query_details` and `query_retention_days` in model capabilities. When enabled, authorized subscribers can see `data.query` on the action event where Codex exposed it, sometimes only on completion. For a batch, `query` joins observed search terms with newlines, in order. The controller accepts up to 16 terms per action, each at most 1,024 characters. Oversized terms and recognized credentials are omitted. A page-open display label is never a query. Match `search_id` within the turn. Missing terms can indicate unavailable data, redaction, expiry or access restrictions. The shared application needs explicit opt-in and its own run ID. Query permission grants no expanded source or session access. All holders of the application key act as the same application.
+
+An illustrative search event follows.
+
+```text
+id: 43
+event: web_search.started
+data: {"id":43,"type":"web_search.started","conversation_id":"conv_example","run_id":"run_example","created_at":1798156800,"data":{"turn_id":"research_example","output_id":"resp_example","search_id":"ws_gateway_example","adapter":"codex-app-server","action":"search","mode":"live","status":"started","provenance":"structured","steering_seq":39}}
+```
+
+| Event | Interpretation |
+| --- | --- |
+| `web_search.policy` | Effective mode and observation capability |
+| `web_search.started`, `web_search.searching` | Actual observed action or progress |
+| `web_search.completed` | Item ended. Status `ended` leaves retrieval unknown. Only `verified` confirms retrieval |
+| `web_search.failed`, `web_search.unconfirmed` | Observed failure or unresolved delivery |
+| `source.discovered` | Structured source returned for an action |
+| `web_page.opened`, `web_page.extracted` | Verified page access or extraction |
+| `source.mentioned` | Link in answer, with no retrieval claim |
+| `citation.created` | Verified attribution to a Unicode code-point range with exclusive end |
+| `web_search.summary` | Turn-level outcome, observation count and truncation |
+
+For a native `web_search.completed` with `action:search`, inspect the individual fields before displaying a confirmation.
+
+| Observed evidence | Interpretation |
+| --- | --- |
+| No usable array, unqualified data or missing matching start | `results_available:false`, `retrieval:unknown`, no result count |
+| Explicit empty array on a qualified action | `results_available:true`, `result_count:0`, `retrieval:empty` |
+| Recognized results on a qualified action | `results_available:true`. Only `retrieval:verified` confirms that the provider returned search results |
+| `partial:true` or `truncated:true` | Some entries or fields were unavailable, withheld or limited. `result_count` counts reported entries and `returned_count` counts recorded discoveries |
+| `action:openPage` or `findInPage` | Codex 0.179.0 reports the action. `page_access:unknown` leaves successful access unconfirmed |
+
+The summary includes separate counts of verified searches, empty searches, unknown actions, failures, unconfirmed actions, verified pages and verified extractions. A mixed outcome requires inspecting each completion. Even a verified search cannot establish a complete result set, successful page access, factual correctness or precise citation spans. A preceding steering sequence records chronology only. Search turn references cannot be used as steering authorization tokens.
+
+A malformed declaration gives 400, a denied request gives 403, and a policy conflict at continuation gives 409. Missing qualification gives 503. Unsupported contracts give 501. Timeouts, exhausted capacity and provider failures use the existing 504, 429 and 502 responses. After streaming starts, Chat sends an error object and Responses uses `response.failed`. Review uncertain dispatches before explicit recovery.

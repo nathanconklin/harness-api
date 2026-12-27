@@ -70,6 +70,10 @@ If Windows cannot enroll, run `.\scripts\wsl-acceptance.ps1 -Dashboard` in anoth
 
 ## Read the display
 
+**Session capacity** is available with `dashboard:host`. It covers all managed workers across pages, including workers starting or stopping. Compare occupied and available slots, the ordinary limit and the visual count with its reservation and borrowed slots. Free slots include the unused reservation, so ordinary availability can reach zero while visual capacity remains. Running work is subject to a separate concurrency limit. Standalone processes use none of these slots.
+
+Inspect an individual session for its pool, shutdown reason and current memory where available. WSL reports the worker cgroup's `memory.current`, which includes its child processes and charged cache. A partial total covers only measured workers. Unavailable readings are unknown. A capacity reclamation preserves the conversation. If cleanup failed, check the worker and use **Stop** to retry when permitted. The original output may already be saved.
+
 **Running** counts managed sessions resident in the supervisor, including startup and shutdown. **Working** indicates an executing run. **Idle** indicates a ready terminal without pending work. **Waiting** covers questions, permissions and client tool calls. **Paused** includes interrupted runs awaiting review. Waiting and paused work can persist after terminal shutdown, so the counts can overlap. Totals cover all pages.
 
 Each row represents the latest session for a conversation. The activity band samples the last 30 minutes from left to right. Recent activity records exact transitions even for work shorter than a sampling interval. Inspect a row for start and stop times, elapsed session time and the last shutdown reason. Active sessions and pending work remain visible. Inactive rows and lifecycle history cover the last 24 hours. The underlying conversation and event retention settings remain independent.

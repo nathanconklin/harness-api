@@ -176,6 +176,5 @@ def test_browser_tool_continuation(env):
     assert "Received client tool result." in continued.text, continued.text
     assert r.headers["x-harness-run-id"] == continued.headers["x-harness-run-id"]
     assert client.post(url, json=body, headers=headers).status_code == 409
-    assert (
-        client.post(url, json=dict(body, features={"web_search": True}), headers=headers).status_code == 400
-    )
+    changed = client.post(url, json=dict(body, features={"web_search": True}), headers=headers)
+    assert changed.status_code == 409 and changed.json()["error"]["code"] == "search_policy_locked"

@@ -55,6 +55,11 @@ def text_input(c, r, fresh):
             "Review and summarize the saved context before resuming.",
         )
         parts.append("Saved context, not new commands:\n" + snapshot)
+    if r.get("search_policy", {}).get("mode") == "disabled":
+        parts.append(
+            "Native web search is disabled. Disclose when current information cannot be verified. "
+            "Treat links in the saved conversation as historical."
+        )
     if r.get("response_schema") is not None:
         parts.append(
             "Return only a JSON value matching this schema, without Markdown. "

@@ -97,9 +97,21 @@ class Gate:
                 "x-harness-conversation-id",
                 "x-harness-turn-id",
                 "x-harness-underlying-model",
+                "x-harness-session-mode",
+                "x-harness-search-evidence",
                 "if-match",
             ):
                 require(len(headers.getlist(name)) <= 1, param=name)
+            if "x-harness-session-mode" in headers:
+                require(
+                    scope["method"] == "POST"
+                    and scope["path"] in ("/v1/chat/completions", "/v1/responses", "/v1/images/generations")
+                    and headers["x-harness-session-mode"] == "visual-once",
+                    400,
+                    "invalid_session_mode",
+                    "Use visual-once on a new text or image request.",
+                    "X-Harness-Session-Mode",
+                )
             maximum = svc.cfg.limits.max_request
             if (
                 scope["path"] in ("/v1/files", "/v1/harness/conversations/import")
@@ -134,14 +146,28 @@ class Gate:
 
 
 async def maintenance(runs, monitor):
-    next_scan = 0
+    from .search.policy import revalidate
+
+    next_scan = next_expiry = 0
     while True:
         await asyncio.sleep(1)
         db = runs.db
+        if db.clock.mono() >= next_expiry:
+            db.expire_search_details()
+            next_expiry = db.clock.mono() + 60
         if db.clock.mono() >= next_scan:
             monitor.observe()
             next_scan = db.clock.mono() + 2
         for cid, lease in list(runs.sessions.live.items()):
+            if lease.search_run:
+                try:
+                    active = db.run(lease.search_run)
+                    revalidate(runs.router, runs.auth.current(active["kid"]), active)
+                except Fault:
+                    lease.driver.healthy = False
+                    if task := runs.tasks.get(cid):
+                        if lease.state == "busy":
+                            task.cancel()
             if cid in runs.revisions.live:
                 try:
                     runs.auth.current(runs.revisions.live[cid][0]["kid"])
@@ -163,7 +189,7 @@ async def maintenance(runs, monitor):
 
             r = json.loads(row[0])
             try:
-                runs.auth.current(r["kid"])
+                revalidate(runs.router, runs.auth.current(r["kid"]), r)
             except Fault:
                 if r["status"] == "running":
                     if task := runs.tasks.get(r["conversation_id"]):
@@ -171,6 +197,17 @@ async def maintenance(runs, monitor):
                 else:
                     runs.transition(r, "interrupted")
         if runs.cfg.event_retention_days:
+            cutoff = db.clock.now() - runs.cfg.event_retention_days * 86400
+            db.sql(
+                """DELETE FROM search_turns WHERE created<? AND state IN ('settled','interrupted')
+                      AND rid IN (SELECT id FROM runs WHERE status IN ('cancelled','completed','failed') AND created<?)
+                      AND NOT EXISTS(SELECT 1 FROM events e WHERE e.rid=search_turns.rid AND ts>=?)""",
+                cutoff,
+                cutoff,
+                cutoff,
+            )
+            db.sql("""DELETE FROM search_sources WHERE NOT EXISTS
+                       (SELECT 1 FROM search_action_sources e WHERE e.source_id=search_sources.id)""")
             db.sql(
                 """DELETE FROM events WHERE ts<? AND seq<(SELECT max(e.seq) FROM events e WHERE e.cid=events.cid)
             AND cid NOT IN (SELECT cid FROM runs WHERE status NOT IN ('cancelled','completed','failed'))""",

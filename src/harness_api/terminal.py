@@ -84,8 +84,22 @@ def render(
     for status in ("running", "working", "idle", "paused", "waiting", "external"):
         label = "Standalone" if status == "external" else status.title()
         text.append(f"  ● {label} {data['counts'][status]}   ", style="bold " + COLORS[status])
+    if cap := data.get("capacity"):
+        text.append(
+            f"\n  Sessions {cap['occupied']}/{cap['total']} occupied · {cap['available']} free"
+            f"   Ordinary {cap['ordinary']}/{cap['ordinary_limit']}   Visual {cap['visual']}"
+            f"   Reserved {cap['reserved_used']}/{cap['reserved']}   Borrowed {cap['borrowed']}",
+            style="#73e1c9",
+        )
+        if cap["memory_bytes"] is not None:
+            text.append(
+                f"   {cap['memory_bytes'] / 2**20:.0f} MiB"
+                + ("*" if cap["memory_sample_count"] < cap["occupied"] else "")
+            )
+        else:
+            text.append("   Memory unknown")
     text.append(
-        "\n\n  HARNESS                    STATUS      STARTED    ELAPSED    IDLE LEFT     LAST 30 MIN                 NOW\n",
+        "\n  HARNESS                    STATUS      STARTED    ELAPSED    IDLE LEFT     LAST 30 MIN                 NOW\n",
         style="#9baaba",
     )
     for i, row in enumerate(data["data"]):
@@ -109,6 +123,15 @@ def render(
         text.append("  No recent harnesses. Start a conversation to see activity here.\n")
     else:
         row = data["data"][index]
+        if row.get("session_pool"):
+            memory = row.get("memory_bytes")
+            text.append(f"  {row['session_pool'].title()}", style="#73e1c9")
+            if row["session_id"]:
+                text.append(" · Single-use" if row["automatic_cleanup"] else " · Interactive")
+                text.append(" · Memory unknown" if memory is None else f" · {memory / 2**20:.0f} MiB")
+                text.append(" · Reclaimable" if row["reclaimable"] else " · Protected")
+                if row["cleanup_failed"]:
+                    text.append(" · Cleanup failed", style="yellow")
         text.append(f"\n  {row['id']}    ", style="#73e1c9")
         text.append(
             "Read-only · activity unknown"
@@ -118,6 +141,8 @@ def render(
         text.append(
             f"\n  Start {row['started_at'] or '—'}   Stop {row['stopped_at'] or '—'}   {row.get('last_shutdown_reason') or ''}\n"
         )
+        if row.get("search_mode"):
+            text.append(f"  Web research {row['search_mode']} · {row['search_status']}    ")
         text.append(f"  Recovery {row.get('recovery_outcome') or '—'}    ")
         for key, action in KEYS.items():
             text.append(f" [{key}]{action}", style="#73e1c9" if action in row["actions"] else "#667582")

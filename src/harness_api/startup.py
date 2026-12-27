@@ -251,6 +251,21 @@ async def lifetime(cfg, key_path):
             profile_dir = credential_profile(cfg)
             key, kid, effective = dashboard_key(svc, key_path)
             owner = svc.auth.current(kid).owner
+            mode = cfg.web_search.mode
+            if mode != "disabled":
+                search = svc.router.search.get("native")
+                qualified = search.capabilities(
+                    CODEX, effective["underlying_model"], effective["reasoning_effort"], "normal", mode
+                )
+                print(
+                    f"Native search default {mode}. "
+                    + (
+                        "Qualified for the default text model."
+                        if qualified
+                        else "Unavailable for the default text model. Ordinary chat remains available."
+                    ),
+                    flush=True,
+                )
             try:
                 application_key.setup(svc.auth, owner, ask)
             except (Fault, OSError) as exc:

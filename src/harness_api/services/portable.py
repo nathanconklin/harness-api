@@ -24,6 +24,7 @@ RUN = {
 PLAN = {"revision", "text", "checks", "tasks", "criteria"}
 QUESTION = {"kind", "questions", "run_id", "justification", "operation", "name"}
 EVENT = {"seq", "ts", "rid", "kind"}
+RESEARCH = {"rid", "turn_id", "search_id", "source_id", "seq", "observed", "relation", "url", "rank"}
 INTERVENTION = {
     "id",
     "rid",
@@ -41,7 +42,7 @@ def select(record, keys):
     return {k: record[k] for k in keys if k in record}
 
 
-def snapshot(db, c):
+def snapshot(db, c, *, include_sources=False):
     cid = c["id"]
     result = select(c, {"model", "metadata", "history"})
     result.update(
@@ -73,6 +74,22 @@ def snapshot(db, c):
     ]
     if interventions:
         result.update(format=3, steering=interventions)
+    if include_sources:
+        evidence = [
+            *c.get("imported", {}).get("research", []),
+            *(
+                dict(row)
+                for row in db.sql(
+                    """SELECT t.rid,e.turn_id,e.action_id AS search_id,e.source_id,
+              e.seq,e.observed,e.relation,s.url,e.rank FROM search_action_sources e
+              JOIN search_turns t ON t.id=e.turn_id JOIN search_sources s ON s.id=e.source_id
+              WHERE s.cid=? ORDER BY e.seq""",
+                    cid,
+                )
+            ),
+        ]
+        if evidence:
+            result.update(format=4, research=evidence)
     if prior := c.get("imported"):
         for key in ("runs", "events", "pending"):
             result[key] = prior[key] + result[key]
@@ -93,12 +110,14 @@ def validate(manifest, content, limits):
             "pending",
             "files",
             "steering",
+            "research",
         },
     )
     require(
         type(manifest.get("format")) is int
-        and manifest.get("format") in (1, 2, 3)
-        and ("steering" in manifest) == (manifest.get("format") == 3)
+        and manifest.get("format") in (1, 2, 3, 4)
+        and ("research" in manifest) == (manifest["format"] == 4)
+        and (manifest["format"] == 4 or ("steering" in manifest) == (manifest["format"] == 3))
         and all(n.startswith("workspace/") for n in content)
     )
     if manifest["format"] == 1:
@@ -131,6 +150,31 @@ def validate(manifest, content, limits):
     require(isinstance(steering, list) and len(steering) <= limits.max_entries)
     seen = set()
     run_ids = {r["id"] for r in manifest["runs"]}
+    from ..search.evidence import public_url
+
+    research = manifest.get("research", [])
+    require(isinstance(research, list) and len(research) <= limits.max_entries)
+    for row in research:
+        fields(row, RESEARCH)
+        require(
+            set(row) == RESEARCH
+            and all(
+                isinstance(row[k], str) and 0 < len(row[k]) <= 128 for k in ("rid", "turn_id", "source_id")
+            )
+            and row["rid"] in run_ids
+            and (
+                row["search_id"] is None
+                or isinstance(row["search_id"], str)
+                and len(row["search_id"]) <= 128
+            )
+            and row["relation"] in ("opened", "extracted", "discovered", "mentioned")
+            and type(row["seq"]) is int
+            and row["seq"] > 0
+            and type(row["observed"]) in (int, float)
+            and (row["rank"] is None or type(row["rank"]) is int)
+            and isinstance(row["url"], str)
+            and public_url(row["url"]) == row["url"]
+        )
     for entry in steering:
         fields(entry, INTERVENTION)
         require(
@@ -187,6 +231,19 @@ def restore_progress(svc, who, c, manifest, written):
     for event in manifest["events"]:
         event["rid"] = runs.get(event.get("rid"))
     progress = c["imported"] = dict(runs=manifest["runs"], events=manifest["events"], pending=[])
+    if manifest.get("research"):
+        identities = {}
+        progress["research"] = []
+        for row in manifest["research"]:
+            item = dict(row, rid=runs[row["rid"]])
+            for field, prefix in (
+                ("turn_id", "research"),
+                ("search_id", "ws_gateway"),
+                ("source_id", "source"),
+            ):
+                if row[field]:
+                    item[field] = identities.setdefault((field, row[field]), uid(prefix))
+            progress["research"].append(item)
     if manifest.get("steering"):
         progress["steering"] = [
             dict(row, id=uid("steer"), rid=runs[row["rid"]]) for row in manifest["steering"]

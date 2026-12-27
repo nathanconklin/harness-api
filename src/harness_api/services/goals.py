@@ -32,7 +32,7 @@ async def verified_turns(driver, c, r, cfg):
             if event["type"] in ("question", "permission", "client_tool"):
                 return
         if getattr(driver, "scope_pending", False):
-            yield {"type": "text", "text": "The human instruction still needs a goal scope assessment."}
+            yield {"type": "text", "text": "A goal scope assessment is still required."}
             return
         evidence = []
         for argv in checks:

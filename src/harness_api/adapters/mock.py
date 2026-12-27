@@ -57,6 +57,7 @@ class Mock:
         return SteeringResult("delivered")
 
     async def start(self, c, r):
+        self.search_mode = r.get("search_mode", "disabled")
         self.registry.starts += 1
         previous = c.get("native", {})
         if previous.get("id", "").startswith("mock_") and not self.registry.fail_resume:
@@ -74,6 +75,8 @@ class Mock:
             self.active = ActiveTurn(self.native_id, uid("native"))
             observer.opened(self.active)
         try:
+            if self.search_mode != "disabled":
+                yield dict(type="search_turn", native=self.active.turn if self.active else uid("native"))
             async for event in self.exchange(c, r):
                 yield event
         finally:

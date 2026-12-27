@@ -24,7 +24,8 @@ class App:
         self.delivery = "normal"
         self.turn = None
 
-    async def launch(self, cfg, ws, provider, mode, argv, *, mcp_tools):
+    async def launch(self, cfg, ws, provider, mode, argv, *, mcp_tools, search_mode="disabled"):
+        self.search_mode = search_mode
         assert argv[1:] == ["app-server", "--listen", "stdio://"]
         self.allowed = mcp_tools
 
@@ -75,6 +76,12 @@ class App:
             self.rpc(id=ident, result={})
         elif method == "account/read":
             self.rpc(id=ident, result={"account": {"type": "chatgpt"}})
+        elif method == "config/read":
+            assert p == {"cwd": "/workspace", "includeLayers": False}
+            self.rpc(id=ident, result={"mode": getattr(self, "override", self.search_mode)})
+        elif method == "configRequirements/read":
+            assert p is None
+            self.rpc(id=ident, result={"allowed": [self.search_mode]})
         elif method == "thread/start":
             self.rpc(
                 id=ident,

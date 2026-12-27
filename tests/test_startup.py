@@ -1093,6 +1093,10 @@ def test_guided_evidence_needs_review(live, tmp_path, monkeypatch, selection):
             "second": ["xhigh"],
         }
         assert sum(call.args[1].image for call in probes.await_args_list) == int(bool(image))
+        text_probes = [call.args[1] for call in probes.await_args_list if not call.args[1].image]
+        assert len(text_probes) == sum(len(efforts) for efforts in report["models"].values())
+        assert all(probe.optional_resume for probe in text_probes)
+        assert report["evidence"]["resume"] == "passed" and "resume" in report["features"]
         assert registry.available(CODEX)
         assert registry.available(IMAGE) == bool(image and selection != "image_failed")
         if selection == "image_failed":

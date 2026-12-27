@@ -186,6 +186,35 @@ def test_only_authenticated_application_requests(env):
     assert image.json()["data"][0]["b64_json"]
 
 
+def test_chatbot_fields_preserve_application_permissions_and_general_functions(env, monkeypatch):
+    api, svc, _, _ = env
+    monkeypatch.delenv("HARNESS_API_KEY", raising=False)
+    app = install(svc)
+    body = dict(model=CODEX, messages=[{"role": "user", "content": "hello"}])
+    endpoint = "/v1/chat/completions"
+    for extra, status in [
+        (dict(tool_ids=["server:websearch"]), 403),
+        (dict(features={"web_search": True}), 403),
+        (dict(features={"web_search": "false"}), 400),
+        (dict(features={"web_search": False, "unknown": True}), 400),
+        (dict(tool_ids=["unknown"]), 400),
+        (dict(params={"function_calling": "legacy"}), 400),
+        (dict(tool_ids=["server:websearch"], features={"web_search": False}), 400),
+    ]:
+        assert api.post(endpoint, json=body | extra, headers=app).status_code == status
+    # Enrolled non-chatbot devices and Responses retain their original wire contracts.
+    assert api.post(endpoint, json=body | dict(tool_ids=[])).status_code == 400
+    assert api.post("/v1/responses", json=dict(input="hello", tool_ids=[]), headers=app).status_code == 400
+    assert not svc.router.registry.commands
+    custom = dict(type="function", function=dict(name="lookup", parameters={"type": "object"}))
+    result = api.post(
+        endpoint,
+        headers=app,
+        json=dict(model=CODEX, messages=[{"role": "user", "content": "[tool] lookup"}], tools=[custom]),
+    )
+    assert result.json()["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "lookup"
+
+
 def test_application_conversations_and_retries_remain_separate_after_rotation(env):
     api, svc, _, _ = env
     app = install(svc)

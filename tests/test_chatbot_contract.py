@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+from test_application_key import install
 
 from harness_api.config import load_config
 
@@ -16,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHATBOT = ROOT.parent / "chatbot-with-cot-visualization"
 
 
-def research_schemas():
+def research_schemas(include_web=False):
     # Read literal schema arguments only. Avoid importing the unrelated research sandbox.
     tree = ast.parse((CHATBOT / "src/services/research_tools.py").read_text(encoding="utf-8"))
     assignments = {
@@ -33,7 +34,7 @@ def research_schemas():
     for call in assignments["TOOLS"].elts:
         assert call.func.id == "tool_schema"
         name, description, properties, required = [ast.literal_eval(Values().visit(a)) for a in call.args]
-        if name not in ("web_search", "read_url"):
+        if include_web or name not in ("web_search", "read_url"):
             result.append(
                 dict(
                     type="function",
@@ -53,7 +54,8 @@ def research_schemas():
 
 
 @pytest.mark.skipif(not CHATBOT.is_dir(), reason="Requires the neighboring chatbot checkout")
-def test_chatbot_registry_real_schemas_and_sse(env, monkeypatch):
+@pytest.mark.parametrize("application", [True, False])
+def test_chatbot_registry_real_schemas_and_sse(env, monkeypatch, application):
     monkeypatch.syspath_prepend(str(CHATBOT))
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     from src.config.model_registry import load_registry
@@ -71,10 +73,14 @@ def test_chatbot_registry_real_schemas_and_sse(env, monkeypatch):
     settings = Settings(registry=registry, allowed_provider_hosts=(values["ALLOWED_PROVIDER_HOSTS"],))
     assert validate_provider_target(profile, settings).base_url == "https://localhost:9443/v1"
     c, svc, _, _ = env
-    svc.cfg.key_policies["chatbot"] = load_config(ROOT / "config/harness.example.yaml").key_policies[
-        "chatbot"
-    ]
-    headers = {"Authorization": "Bearer " + svc.auth.issue("alice", "browser-backend", "chatbot")}
+    if application:
+        monkeypatch.delenv("HARNESS_API_KEY", raising=False)
+        headers = install(svc)
+    else:
+        svc.cfg.key_policies["chatbot"] = load_config(ROOT / "config/harness.example.yaml").key_policies[
+            "chatbot"
+        ]
+        headers = {"Authorization": "Bearer " + svc.auth.issue("alice", "browser-backend", "chatbot")}
     tools = research_schemas()
     assert len(tools) == 3
     messages = [{"role": "user", "content": "[tool] Search the document."}]
