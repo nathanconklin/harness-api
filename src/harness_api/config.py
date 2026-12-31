@@ -44,6 +44,7 @@ SEARCH_SCOPES = {
 }
 SCOPES |= SEARCH_SCOPES
 SCOPES.add("settings:override_summary")
+SCOPES.update({"commands:read", "conversations:sync"})
 SUMMARY_LEVELS = ("none", "auto", "concise", "detailed")
 
 
@@ -254,7 +255,10 @@ class Settings(Strict):
     isolation: Isolation = Isolation()
     limits: Limits = Limits()
     key_policies: dict[str, Policy] = {
-        "personal": Policy(scopes=SCOPES - SEARCH_SCOPES - {"dashboard:host"}, allowed_routes=set(ROUTES))
+        "personal": Policy(
+            scopes=SCOPES - SEARCH_SCOPES - {"dashboard:host", "commands:read", "conversations:sync"},
+            allowed_routes=set(ROUTES),
+        )
     }
     session_idle_timeout_seconds: PositiveInt = 1800
     goal_checks: list[list[str]] = []

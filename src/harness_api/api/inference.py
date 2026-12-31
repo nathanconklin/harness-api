@@ -320,7 +320,16 @@ def dispatch(request, data, endpoint, path_id=None):
             }
         )
         if path_id:
-            normal.update({"mode", "plan_id", "plan_revision", "expected_conversation_version"})
+            normal.update(
+                {
+                    "mode",
+                    "plan_id",
+                    "plan_revision",
+                    "expected_conversation_version",
+                    "goal_confirmation",
+                    "client_turn",
+                }
+            )
         fields(data, common | normal | {"tools", "tool_choice"})
         require(data.get("store", True) is True and data.get("n", 1) == 1, param="store")
         require(isinstance(data.get("instructions", ""), str), param="instructions")

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.datastructures import UploadFile
 
-from ..common import Fault, encode, fields, found, parse, require
+from ..common import Fault, digest, encode, fields, found, parse, require
 from ..search.evidence import PUBLIC_EVENTS, expanded, project
 from ..security import check_content
 from ..services import portable as portability
@@ -488,6 +488,17 @@ async def events(cid: str, request: Request):
         current = svc.auth.current(w.kid)
         batch = db.events(cid, offset, rid=rid)
         for event in batch:
+            if event["type"].startswith("file.") and "files:read" not in current.policy.scopes:
+                event["data"] = {}
+                continue
+            if event["type"].startswith("command."):
+                if (
+                    current.application
+                    or "commands:read" not in current.policy.scopes
+                    or db.run(event["run_id"])["model"] not in current.policy.allowed_routes
+                ):
+                    event["data"] = {}
+                continue
             if event["type"].startswith(PUBLIC_EVENTS):
                 record = db.run(event["run_id"])
                 if record["model"] not in current.policy.allowed_routes:
@@ -738,4 +749,112 @@ async def imported(cid: str, request: Request):
     result = svc.db.conversation_for(w, cid).get("imported", {"runs": [], "events": [], "pending": []})
     if "search:sources:read" not in w.policy.scopes:
         result.pop("research", None)
+    return result
+
+
+@router.get("/harness/conversations/{cid}/snapshot")
+async def conversation_snapshot(cid: str, request: Request):
+    """One consistent read. The cursor covers exactly the resource versions returned here."""
+    svc, w = context(request, "conversations:read")
+    require(not w.application, 403, "forbidden")
+    db = svc.db
+    with db.tx():
+        c = db.conversation_for(w, cid)
+        require(not c["model"] or c["model"] in w.policy.allowed_routes, 403, "forbidden")
+        cursor = db.sql("SELECT coalesce(max(seq),0) FROM events WHERE cid=?", cid).fetchone()[0]
+        row = db.sql("SELECT id FROM runs WHERE cid=? ORDER BY rowid DESC LIMIT 1", cid).fetchone()
+        rid = request.query_params.get("run_id") or (row[0] if row else None)
+        run = None
+        answer = None
+        interactions = []
+        if rid:
+            r = svc.steering.readable(w, rid)
+            require(r["conversation_id"] == cid, 404, "not_found")
+            run = public_run(r)
+            run["steering"] = svc.steering.snapshot(w, r)
+            interactions = [
+                json.loads(x[0])
+                for x in db.sql(
+                    "SELECT data FROM interactions WHERE cid=? AND rid=? ORDER BY rowid", cid, rid
+                )
+            ]
+            if r["status"] == "completed" and r["endpoint"] == "responses":
+                output = db.sql(
+                    "SELECT data FROM outputs WHERE cid=? AND rid=? AND id=?", cid, rid, r["output_id"]
+                ).fetchone()
+                if output:
+                    answer = "".join(
+                        part["text"]
+                        for item in json.loads(output[0])["output"]
+                        if item["type"] == "message"
+                        for part in item["content"]
+                        if part["type"] == "output_text"
+                    )
+        return dict(
+            conversation_id=cid,
+            revision=c["rev"],
+            workspace_version=c["workspace_version"],
+            cursor=cursor,
+            run=run,
+            answer=answer,
+            plan=c["plans"][-1] if c["plans"] else None,
+            interactions=interactions,
+        )
+
+
+@router.post("/harness/conversations/{cid}/goal-preview")
+async def goal_preview(cid: str, request: Request):
+    svc, w = context(request, "conversations:read", "runs:execute", "conversations:write")
+    data = await body(request)
+    require(not w.application, 403, "forbidden")
+    fields(data, {"objective"})
+    objective = data.get("objective")
+    require(isinstance(objective, str) and objective.strip() and not objective.startswith("plan_"))
+    check_content(data)
+    c = mutable(svc, w, cid, request, True)
+    require(
+        w.policy.max_goal_seconds and (not c["model"] or c["model"] in w.policy.allowed_routes),
+        403,
+        "forbidden",
+    )
+    # A bound plan always wins in existing goal admission. Never reuse it for a different objective.
+    checks = svc.cfg.goal_checks
+    direct = bool(checks and not c["plans"])
+    return dict(
+        direct=direct,
+        objective=objective,
+        checks=checks,
+        workspace_version=c["workspace_version"],
+        revision=c["rev"],
+        confirmation=digest([w.kid, cid, c["rev"], c["workspace_version"], objective, checks])
+        if direct
+        else None,
+    )
+
+
+@router.put("/harness/conversations/{cid}/context")
+async def synchronize_context(cid: str, request: Request):
+    svc, w = context(request, "conversations:read", "conversations:write")
+    data = await body(request)
+    require(not w.application, 403, "forbidden")
+    fields(data, {"items", "replace"})
+    check_content(data)
+    require(type(data.get("replace")) is bool and key(request) and isinstance(data.get("items"), list))
+    require(all(isinstance(x, dict) and x.get("role") in ("user", "assistant") for x in data["items"]))
+
+    if data["replace"] and "conversations:delete" not in w.policy.scopes:
+        w.need("conversations:sync")
+
+    def sync():
+        c = mutable(svc, w, cid, request, True)
+        require(not c["model"] or c["model"] in w.policy.allowed_routes, 403, "forbidden")
+        if data["replace"]:
+            c["history"] = []
+        add_items(c, data["items"], limit=1000)
+        invalidate(c, svc)
+        svc.db.event(cid, None, "context.synchronized", dict(revision=c["rev"]))
+        return dict(revision=c["rev"], workspace_version=c["workspace_version"])
+
+    with svc.db.tx():
+        result, _ = svc.db.dedup(w.ledger_owner, key(request), ["sync", cid, version(request), data], sync)
     return result

@@ -95,7 +95,7 @@ def reconcile(db, cid, rid=None, reviewed_digest=None):
         with db.tx():
             for name in removed:
                 db.sql("DELETE FROM files WHERE id=?", indexed[name]["id"])
-                db.event(cid, rid, "file.deleted", {"file_id": indexed[name]["id"]})
+                db.event(cid, rid, "file.deleted", {"file_id": indexed[name]["id"], "path": name})
             for name in sorted(changes):
                 old = indexed.get(name)
                 fid = old["id"] if old else uid("file")
@@ -113,7 +113,12 @@ def reconcile(db, cid, rid=None, reviewed_digest=None):
                     old["revision"] + 1 if old else 1,
                     "assistants_output",
                 )
-                db.event(cid, rid, "file.updated", {"file_id": fid, "path": name})
+                db.event(
+                    cid,
+                    rid,
+                    "file.updated",
+                    {"file_id": fid, "path": name, "status": "modified" if old else "created"},
+                )
             c["workspace_version"] += 1
             c["grants"] = []
             db.save(c)

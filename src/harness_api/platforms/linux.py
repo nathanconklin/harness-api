@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..common import Fault, require, uid
 from ..security import check_content
+from ..services.observations import observation, result
 
 
 def command(workspace, argv, readonly):
@@ -177,6 +178,11 @@ def sandbox_message(output):
 
 
 async def execute(cfg, workspace, argv, readonly):
+    with observation(argv, readonly) as observed:
+        return await _execute(cfg, workspace, argv, readonly, observed)
+
+
+async def _execute(cfg, workspace, argv, readonly, observed):
     args = command(workspace, argv, readonly)
     group = Group(cfg.isolation)
     proc = None
@@ -192,6 +198,8 @@ async def execute(cfg, workspace, argv, readonly):
             stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,
         )
+        if observed:
+            observed[0]()
         async with asyncio.timeout(cfg.limits.tool):
             chunks = bytearray()
             while chunk := await proc.stdout.read(65536):
@@ -202,6 +210,7 @@ async def execute(cfg, workspace, argv, readonly):
             if status and text.startswith("bwrap:"):
                 raise Fault(503, "sandbox_error", sandbox_message(text))
             check_content(text)
+            result(observed, status, text)
             return {"exit_code": status, "output": text}
     finally:
         group.close()

@@ -230,6 +230,22 @@ class Router:
                     for cap in v["reasoning_summary"].values()
                 )
         return dict(
+            managed_actions={}
+            if who.application
+            else dict(
+                execute=executable and "conversations:read" in who.policy.scopes,
+                controls="runs:control" in who.policy.scopes,
+                questions="interactions:answer" in who.policy.scopes,
+                permissions="permissions:decide" in who.policy.scopes,
+                approve="plans:approve" in who.policy.scopes,
+                files={"files:read", "files:write"} <= who.policy.scopes,
+                goals=bool(who.policy.max_goal_seconds and executable),
+                commands="commands:read" in who.policy.scopes,
+                snapshot=True,
+                context_sync=True,
+                replace_context=bool({"conversations:sync", "conversations:delete"} & who.policy.scopes),
+                goal_preview=True,
+            ),
             execution_profile=self.cfg.execution_profile,
             session_idle_timeout_seconds=self.cfg.session_idle_timeout_seconds,
             session_management=dict(

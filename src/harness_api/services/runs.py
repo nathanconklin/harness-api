@@ -12,6 +12,7 @@ from ..security import check_content
 from .activity import Activity
 from .contracts import limit_text, tokenizer, validate_result
 from .files import Files, validate_image
+from .observations import observe_commands
 from .planning import approve_plan, make_plan, plan_digest, policy_digest
 from .references import describe
 from .revisions import Revisions
@@ -386,6 +387,20 @@ class Runs:
                 require(
                     count < who.policy.max_daily_images, 429, "image_budget", "Daily image budget reached."
                 )
+            if "goal_confirmation" in body:
+                require(
+                    mode == "goal"
+                    and c
+                    and not c["plans"]
+                    and self.cfg.goal_checks
+                    and body["goal_confirmation"]
+                    == digest(
+                        [who.kid, cid, c["rev"], c["workspace_version"], prompt, self.cfg.goal_checks]
+                    ),
+                    409,
+                    "goal_changed",
+                    "Review the current objective, workspace and checks.",
+                )
             if mode == "goal" and not (c and c["plans"]):
                 require(
                     not body.get("plan_id") and not prompt.startswith("plan_") and bool(prompt.strip()),
@@ -477,6 +492,12 @@ class Runs:
                 elapsed=0,
                 artifacts=[],
             )
+            if "client_turn" in body:
+                require(
+                    isinstance(body["client_turn"], str)
+                    and re.fullmatch("[a-zA-Z0-9_-]{1,128}", body["client_turn"])
+                )
+                r["client_turn"] = body["client_turn"]
             if session_mode:
                 r["session_mode"] = session_mode
             if interaction_mode:
@@ -721,6 +742,7 @@ class Runs:
                 r["error"]["capacity"] = error.capacity
             self.transition(r, status)
 
+    @observe_commands
     async def consume(self, c, r, lease, started, evidence, progress=None):
         cid = c["id"]
         rid = r["id"]
@@ -982,7 +1004,7 @@ class Runs:
             if text:
                 check_content(text)
                 if not evidence and not activity.enhanced:
-                    activity.publish(("\n" if activity.parts else "") + text)
+                    activity.publish(("\n" if activity.parts else "") + text, answer_echo=True)
                 self.db.event(cid, rid, "text.delta", {"text": text, "output_id": r["output_id"]})
                 append(c, "assistant", text)
             if r.get("artifacts"):

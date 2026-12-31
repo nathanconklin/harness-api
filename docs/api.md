@@ -510,3 +510,13 @@ For a native `web_search.completed` with `action:search`, inspect the individual
 The summary includes separate counts of verified searches, empty searches, unknown actions, failures, unconfirmed actions, verified pages and verified extractions. A mixed outcome requires inspecting each completion. Even a verified search cannot establish a complete result set, successful page access, factual correctness or precise citation spans. A preceding steering sequence records chronology only. Search turn references cannot be used as steering authorization tokens.
 
 A malformed declaration gives 400, a denied request gives 403, and a policy conflict at continuation gives 409. Missing qualification gives 503. Unsupported contracts give 501. Timeouts, exhausted capacity and provider failures use the existing 504, 429 and 502 responses. After streaming starts, Chat sends an error object and Responses uses `response.failed`. Review uncertain dispatches before explicit recovery.
+
+### Managed workspace clients
+
+Use a dedicated enrolled Codex device. Replacing idle context requires conversations:sync or conversations:delete in addition to read and write. File event paths require files:read. Ignore activity marked answer_echo when rendering the separate final answer. Discover managed_actions and steering before submission. The optional commands:read scope authorizes sanitized command.started and command.finished evidence when both the executor and observer have access. A start means dispatch into the isolated launcher. A failed launch, interruption or absent finish never confirms success. Only allowlisted arguments and bounded test summaries are retained. File and tool requests remain separate evidence.
+
+GET /v1/harness/conversations/{cid}/snapshot returns an authorized run, answer, interactions, plan, versions and resumable cursor. Optional run_id selects an earlier run in the same conversation. Pass a client_turn identifier on managed submissions to recover correlation across lost responses.
+
+PUT /v1/harness/conversations/{cid}/context takes user and assistant items, a replace boolean, If-Match and Idempotency-Key. An idle sync invalidates native context, plans and grants while retaining execution records and files.
+
+POST /v1/harness/conversations/{cid}/goal-preview accepts an objective and If-Match. Show effective checks and workspace to the user. For a confirmed direct goal send the returned confirmation as goal_confirmation with the same input and revision. A change requires another review. When direct is false request a read-only plan.
