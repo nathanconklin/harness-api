@@ -141,24 +141,37 @@ async def terminal(app, api, url):
             503, "https_status", f"Local HTTPS discovery returned HTTP {exc.response.status_code}."
         ) from None
     deadline = asyncio.timeout(15)
+    activation_error = None
 
     def ready():
+        nonlocal activation_error
         deadline.reschedule(None)
         if app is None:
             notify("attached")
         else:
+            if pending := app.state.codex_switch:
+                try:
+                    pending.activate()
+                except (Fault, OSError, ValueError) as error:
+                    activation_error = error
+                    board.exit()
+                    return
             del api.headers["X-Harness-Startup"]
             app.state.startup_token = None
             atomic(app.state.launcher_pid, str(os.getpid()).encode())
             notify("ready")
 
     board = Dashboard(api, dashboard_url=url, ready=ready, attached=app is None)
+    if app is not None:
+        board.version_notice = app.state.codex_notice
     try:
         async with deadline:
             await board.run_async()
     except TimeoutError:
         if not deadline.expired():
             raise
+    if activation_error:
+        raise activation_error
     require(
         not deadline.expired(),
         503,
@@ -216,8 +229,14 @@ async def serve_session(app, server, listener, tls, key, effective, public=None)
         await server.shutdown()
 
 
-async def lifetime(cfg, key_path):
+async def lifetime(cfg, key_path, *, pending=None):
+    from .codex_upgrade import version_notice
+
     app = create_app(cfg)
+    app.state.codex_switch = pending
+    app.state.codex_notice = version_notice(cfg)
+    if app.state.codex_notice:
+        print(app.state.codex_notice, flush=True)
     options = server_options(cfg)
     options["log_level"] = "error"
     config = uvicorn.Config(app, lifespan="off", **options)
@@ -284,7 +303,7 @@ async def lifetime(cfg, key_path):
                 await until_exit(work, relay.wait(), "The Codex provider relay stopped unexpectedly.")
 
 
-async def supervise(cfg, key_path, *, owner_pid=None):
+async def supervise(cfg, key_path, *, owner_pid=None, pending=None):
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     with contextlib.ExitStack() as stack:
@@ -298,7 +317,7 @@ async def supervise(cfg, key_path, *, owner_pid=None):
             stack.callback(os.close, fd)
             loop.add_reader(fd, stop.set)
             stack.callback(loop.remove_reader, fd)
-        work = attach(cfg, key_path) if owner_pid else lifetime(cfg, key_path)
+        work = attach(cfg, key_path) if owner_pid else lifetime(cfg, key_path, pending=pending)
         await until_exit(work, stop.wait())
 
 
@@ -317,7 +336,7 @@ def claim_installation(fd, marker):
         marker.unlink(missing_ok=True)
         return None
     require(
-        os.getenv("HARNESS_QUALIFY") not in ("1", "image"),
+        os.getenv("HARNESS_QUALIFY") not in ("1", "image", "upgrade", "rollback"),
         409,
         "already_running",
         "Stop Harness API in the first terminal before requalifying.",
@@ -348,6 +367,15 @@ def launch(config_path):
     fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         owner = claim_installation(fd, private / "launcher.pid")
+        if (mode := os.getenv("HARNESS_QUALIFY")) in ("upgrade", "rollback"):
+            from .codex_upgrade import switch
+
+            with switch(path, mode == "rollback", ask) as pending:
+                asyncio.run(supervise(pending.cfg, private / "dashboard.key", pending=pending))
+            print(
+                f"Harness API stopped. Codex {pending.cfg.harnesses['codex'].qualified_version} selected."
+            )
+            return
         if os.getenv("HARNESS_QUALIFY") == "image":
             from .qualification import qualify_image
 

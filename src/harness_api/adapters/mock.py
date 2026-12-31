@@ -107,6 +107,9 @@ class Mock:
             }
             return
         if (text.startswith("[ask]") or r["mode"] == "plan") and "answer" not in r:
+            if r.get("interaction_mode") == "stateless":
+                yield {"type": "text", "text": "Which storage strategy should the project use?"}
+                return
             yield {
                 "type": "question",
                 "questions": [

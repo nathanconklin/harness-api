@@ -8,6 +8,7 @@ from ..common import Fault, require
 from ..search.evidence import native_results
 from .cli import CodexCLI
 from .diagnostics import rejection, search_turn_failure
+from .public_reasoning import DELTA, PART, PublicReasoning
 from .rpc import Rpc
 from .steering import ActiveTurn, SteeringCapabilities, SteeringResult
 from .tools import client_functions, managed_tools
@@ -20,9 +21,11 @@ def prompt_hash(text):
 class CodexAppServer(CodexCLI):
     transport = "codex-app-server"
     observer = None
+    on_generation = None
     rpc = None
     current = None
     scope_pending = False
+    public = None
 
     @staticmethod
     def capabilities(route):
@@ -41,6 +44,8 @@ class CodexAppServer(CodexCLI):
         self.current = None
 
     def fail_reader(self, error):
+        if self.public:
+            self.public.discard()
         self.alive = False
         self.finish_window("connection_lost")
         self.ready.set()
@@ -57,6 +62,7 @@ class CodexAppServer(CodexCLI):
         self.expected_session = None
         self.steers = {}
         self.initial = None
+        self.early_activity = []
         self.started = None
         self.confirmed_turn = None
         self.stop = None
@@ -89,6 +95,7 @@ class CodexAppServer(CodexCLI):
         self.stage("codex_connection", "Checking App Server login and thread settings")
         await self.rpc.request("initialize", dict(clientInfo=dict(name="harness-api", version="0.4.0")))
         await self.rpc.send({"method": "initialized"})
+        self.confirmed("App Server initialized")
         account = await self.rpc.request("account/read", dict(refreshToken=False))
         require(
             (account.get("account") or {}).get("type") == "chatgpt",
@@ -96,6 +103,7 @@ class CodexAppServer(CodexCLI):
             "codex_login",
             "Dedicated Codex login required.",
         )
+        self.confirmed("dedicated login verified")
         if self.search_mode != "disabled" or r.get("search_probe"):
             read = await self.rpc.request("config/read", {"cwd": "/workspace", "includeLayers": False})
             limits = await self.rpc.request("configRequirements/read", None)
@@ -157,6 +165,8 @@ class CodexAppServer(CodexCLI):
         return "native_resumed" if previous else "reconstructed" if c["history"] else "started"
 
     async def close(self):
+        if self.public:
+            self.public.discard()
         self.finish_window("session_closed")
         if self.rpc:
             await self.rpc.close()
@@ -227,6 +237,8 @@ class CodexAppServer(CodexCLI):
             self.stop = ev
         elif kind == "tool":
             require(self.confirmed_turn and not self.completed, 502, "turn_mismatch")
+            if self.public:
+                self.public.barrier()
             self.events.put_nowait(ev)
         elif kind == "rejected":
             raise rejection(ev.get("hook"), ev.get("reason"))
@@ -234,12 +246,72 @@ class CodexAppServer(CodexCLI):
             raise Fault(502, "protocol_error", "Unexpected controller event.")
 
     def check_start(self):
+        # Early notifications stay private until correlated. The exchange cannot
+        # consume any queued activity until both confirmations and the RPC match.
+        if self.early_activity:
+            early, self.early_activity = self.early_activity, []
+            for packet in early:
+                self.notification(packet)
         if self.started and self.confirmed_turn:
             require(self.started == self.confirmed_turn, 502, "turn_mismatch")
             self.ready.set()
 
     def notification(self, packet):
         method = packet["method"]
+        p = packet.get("params")
+        if method == "harness/generation":
+            if (
+                self.on_generation
+                and not self.completed
+                and self.started
+                and self.started == self.confirmed_turn == self.turn_id
+                and isinstance(p, dict)
+                and p.get("threadId") == self.native_id
+                and p.get("turnId") == self.turn_id
+            ):
+                self.on_generation()
+            return
+        if method in (DELTA, PART, "item/started", "item/completed"):
+            if not isinstance(p, dict):
+                return
+            item = p.get("item", {})
+            if not isinstance(item, dict):
+                return
+            if method in (DELTA, PART) or item.get("type") in ("reasoning", "agentMessage"):
+                turn = self.started or self.confirmed_turn
+                if self.public and self.initial and not turn and p.get("threadId") == self.native_id:
+                    if len(self.early_activity) < 32 and len(str(packet)) <= 8192:
+                        self.early_activity.append(packet)
+                    else:
+                        self.public.stats["truncated"] = True
+                    return
+                if (
+                    self.public
+                    and not self.completed
+                    and turn
+                    and p.get("turnId") == turn
+                    and p.get("threadId") == self.native_id
+                ):
+                    # The public projection can finish its bounded display budget
+                    # while the same confirmed turn still produces summary deltas.
+                    if (
+                        method == DELTA
+                        and self.on_generation
+                        and self.turn_id == turn == self.confirmed_turn
+                        and self.public.level != "none"
+                        and isinstance(p.get("delta"), str)
+                        and p["delta"].strip()
+                        and isinstance(p.get("itemId"), str)
+                        and 0 < len(p["itemId"]) <= 256
+                        and p["itemId"] not in self.public.closed
+                        and type(p.get("summaryIndex")) is int
+                        and 0 <= p["summaryIndex"] < 1024
+                    ):
+                        self.on_generation()
+                    self.public.observe(method, p)
+                return
+            if item.get("type") not in ("webSearch", "userMessage"):
+                return
         if method not in ("turn/started", "turn/completed", "item/started", "item/completed"):
             return
         p = packet["params"]
@@ -265,6 +337,8 @@ class CodexAppServer(CodexCLI):
                 "turn_failed",
                 "Missing confirmed final answer.",
             )
+            if self.public:
+                self.public.finish()
             self.events.put_nowait(self.stop)
             self.steers.clear()
         else:
@@ -306,6 +380,8 @@ class CodexAppServer(CodexCLI):
                             else self.search_evidence
                         )
                         event.update(native_results(item, proof))
+                if self.public:
+                    self.public.barrier()
                 self.events.put_nowait(event)
                 return
             if item["type"] != "userMessage":
@@ -333,12 +409,32 @@ class CodexAppServer(CodexCLI):
             self.observer.evidence(record["target"], sid, "delivered")
             self.steers.pop(sid)
 
+    async def exchange(self, c, r):
+        if not self.pending:
+            # A persistent worker can serve different turn settings.
+            self.effort = r["effective"]["reasoning_effort"]
+            level = r["effective"].get("reasoning_summary")
+            self.public = (
+                PublicReasoning(
+                    self.cfg.codex_reasoning, level, self.events, r.setdefault("public_activity", {})
+                )
+                if level
+                else None
+            )
+        elif self.public:
+            self.public.stats = r.setdefault("public_activity", {})
+        async for event in super().exchange(c, r):
+            yield event
+
     async def submit(self, line):
         self.stage("codex_hook_timeout", "Confirming Codex turn and submission hook")
         self.ready.clear()
+        self.early_activity.clear()
         self.initial = prompt_hash(line)
         self.started = self.confirmed_turn = self.completed = self.stop = None
         params = dict(threadId=self.native_id, input=[dict(type="text", text=line)])
+        if self.public:
+            params["summary"] = self.public.level
         if self.effort != "provider_default":
             params["effort"] = self.effort
         async with asyncio.timeout(self.cfg.limits.startup):

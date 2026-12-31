@@ -109,7 +109,12 @@ def render(
             f"{'▸' if i == index else ' '} {model[:15]:16} {row['id'][-8:]}  ",
             style="bold reverse" if i == index else "",
         )
-        text.append(f"{status.title():12}", style=COLORS[status])
+        label = status.title()
+        if status == "waiting" and row.get("waiting_for"):
+            label = {"tool": "Wait tool", "answer": "Wait answer", "approval": "Wait review"}[
+                row["waiting_for"]
+            ]
+        text.append(f"{label:12}", style=COLORS[status])
         text.append(
             f"{stamp(row['started_at']):11}{elapsed(row['elapsed_seconds']):11}{elapsed(row['idle_remaining_seconds']):14}"
         )
@@ -141,6 +146,12 @@ def render(
         text.append(
             f"\n  Start {row['started_at'] or '—'}   Stop {row['stopped_at'] or '—'}   {row.get('last_shutdown_reason') or ''}\n"
         )
+        if row.get("waiting_for"):
+            worker = "active" if row["session_id"] else "stopped"
+            text.append(f"  Waiting for {row['waiting_for']} · Worker {worker}", style=COLORS["waiting"])
+            if row.get("wait_expires_at"):
+                text.append(f" · Expires {row['wait_expires_at']}")
+            text.append("\n")
         if row.get("search_mode"):
             text.append(f"  Web research {row['search_mode']} · {row['search_status']}    ")
         text.append(f"  Recovery {row.get('recovery_outcome') or '—'}    ")
@@ -207,6 +218,7 @@ class Dashboard(App):
         self.revealed_key = None
         self.hide_timer = None
         self.attached = attached
+        self.version_notice = None
         self.ready = ready
         self.data = None
         self.page = 1
@@ -273,6 +285,8 @@ class Dashboard(App):
         if self.ready:
             self.ready()
             self.ready = None
+        if self.version_notice:
+            self.notice.update(self.version_notice)
         if self.show_pairing:
             self.run_worker(self.watch_pairing)
 

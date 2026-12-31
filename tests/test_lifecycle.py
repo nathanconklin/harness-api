@@ -173,3 +173,18 @@ def test_uncertain_crash(env):
     assert c.post("/v1/harness/runs/" + rid + "/resume").status_code == 409
     assert post(c, prompt="[crash]", key="crash").status_code == 502
     assert len(svc.router.registry.commands) == 1
+
+
+def test_codex_version_change_reconstructs_without_reusing_thread(env):
+    c, svc, _, _ = env
+    h = svc.cfg.harnesses["codex"]
+    h.qualified_version = "0.179.0"
+    cid = post(c, prompt="first").headers["x-harness-conversation-id"]
+    thread = svc.db.conv(cid)["native"]["id"]
+    assert c.post(sid(cid) + "/stop").is_success
+    h.qualified_version = "0.180.0"
+    assert post(c, cid, prompt="second").is_success
+    assert c.get(sid(cid)).json()["recovery_outcome"] == "reconstructed"
+    conversation = svc.db.conv(cid)
+    assert conversation["native"]["id"] != thread
+    assert [m["content"] for m in conversation["history"] if m["role"] == "user"] == ["first", "second"]

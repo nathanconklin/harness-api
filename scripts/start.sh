@@ -8,23 +8,30 @@ notice=""
 qualify=0
 usage() {
     cat <<'USAGE'
-Usage: ./start.sh [--root /absolute/linux/path] [--qualify | --qualify-image]
+Usage: ./start.sh [--root /absolute/linux/path] [--qualify | --qualify-image | --upgrade-codex | --rollback-codex]
 Run in an interactive WSL 2 terminal. The default installation is
 ~/.local/share/harness-api, or HARNESS_HOME if set.
 The first dashboard owns the API. Additional dashboards attach to it.
 Use --qualify with the app stopped to repeat guided live checks.
 Use --qualify-image with the app stopped to check image generation only and exit.
+Use --upgrade-codex to test the installed Codex and switch only after dashboard readiness.
+Use --rollback-codex to recheck and start the previous approved Codex.
 USAGE
 }
 while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
-        --qualify|--qualify-image)
+        --qualify|--qualify-image|--upgrade-codex|--rollback-codex)
             if [[ "$qualify" != 0 ]]; then
                 echo 'Choose one qualification mode.' >&2
                 exit 2
             fi
-            if [[ "$1" == --qualify-image ]]; then qualify=image; else qualify=1; fi ;;
+            case "$1" in
+                --qualify) qualify=1 ;;
+                --qualify-image) qualify=image ;;
+                --upgrade-codex) qualify=upgrade ;;
+                --rollback-codex) qualify=rollback ;;
+            esac ;;
         --root|--notice)
             if [[ -z "${2:-}" || "$2" == --* ]]; then
                 echo "Missing path for $1" >&2
@@ -77,6 +84,7 @@ fi
     # Keep the controller, adapters and both dashboards in sync. Leave
     # private settings and reviewed pins intact.
     if [[ ! -x "$admin" || ! -f "$base/harness.yaml" ]] ||
+        ! cmp -s "$source_root/scripts/provider-proxy.py" "$base/runtime/share/harness-api/provider-proxy.py" ||
         ! cmp -s "$source_root/scripts/codex-cli-linux.py" "$base/runtime/share/harness-api/codex-cli-linux.py" ||
         ! cmp -s "$source_root/config/harness.example.yaml" "$base/runtime/share/harness-api/harness.example.yaml" ||
         ! "$base/runtime/bin/python" -I -c '
@@ -89,6 +97,7 @@ source = Path(sys.argv[1])
 installed = Path(harness_api.__file__).parent
 for name in (
     "adapters/__init__.py", "adapters/codex_app_server.py", "adapters/steering.py", "adapters/rpc.py",
+    "adapters/public_reasoning.py", "services/activity.py", "services/text_stream.py",
     "services/revisions.py", "services/steering.py", "services/goals.py", "services/planning.py", "services/sessions.py",
     "search/__init__.py", "search/models.py", "search/normalize.py", "search/policy.py",
     "search/registry.py", "search/evidence.py", "search/native.py", "search/qualification.py",
@@ -96,7 +105,7 @@ for name in (
     "services/portable.py", "common.py", "config.py", "backup.py", "adapters/mock.py",
     "adapters/cli.py", "adapters/probe.py", "adapters/tools.py",
     "adapters/images.py", "adapters/context.py", "adapters/diagnostics.py", "qualification.py", "routing.py",
-    "client.py", "terminal.py", "startup.py", "startup_setup.py", "cli.py",
+    "client.py", "terminal.py", "startup.py", "startup_setup.py", "codex_upgrade.py", "cli.py",
     "app.py", "application_key.py", "security.py", "storage.py",
     "api/dashboard.py", "api/resources.py", "api/inference.py", "services/local_dashboard.py", "services/runs.py",
     "web/index.html", "web/dashboard.js", "web/dashboard.css",
@@ -117,11 +126,13 @@ for name in (
 ) 9<"$base"
 # A temporary unit supplies delegated cgroups for the existing Linux sandbox.
 # exec keeps this PID tied to the terminal forwarder. No restart or persistent unit.
+installed_codex="$(type -P codex || true)"
 exec systemd-run --user --quiet --wait --collect --pty --expand-environment=no \
     --property=Delegate='cpu memory pids' --property=DelegateSubgroup=harness-supervisor \
     --property=KillMode=mixed --property=TimeoutStopSec=90 --property=UMask=0077 \
     --property=NoNewPrivileges=yes --property=PrivateTmp=yes \
     --setenv="WSL_DISTRO_NAME=${WSL_DISTRO_NAME:-}" --setenv="TERM=${TERM:-xterm-256color}" \
+    --setenv="HARNESS_INSTALLED_CODEX=$installed_codex" \
     --setenv="TIKTOKEN_CACHE_DIR=$base/private/encodings" --setenv="HARNESS_QUALIFY=$qualify" \
     --setenv="HARNESS_LAUNCHER_PID=$$" --setenv="HARNESS_START_NOTICE=$notice" \
     "$admin" --config "$base/harness.yaml" start

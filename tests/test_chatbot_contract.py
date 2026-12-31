@@ -1,4 +1,4 @@
-"""Optional offline interoperability check against the neighboring, unchanged checkout."""
+"""Optional offline interoperability check against the neighboring chatbot checkout."""
 
 import ast
 import base64
@@ -55,7 +55,8 @@ def research_schemas(include_web=False):
 
 @pytest.mark.skipif(not CHATBOT.is_dir(), reason="Requires the neighboring chatbot checkout")
 @pytest.mark.parametrize("application", [True, False])
-def test_chatbot_registry_real_schemas_and_sse(env, monkeypatch, application):
+@pytest.mark.parametrize("stateless", [False, True])
+def test_chatbot_registry_real_schemas_and_sse(env, monkeypatch, application, stateless):
     monkeypatch.syspath_prepend(str(CHATBOT))
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     from src.config.model_registry import load_registry
@@ -94,8 +95,12 @@ def test_chatbot_registry_real_schemas_and_sse(env, monkeypatch, application):
         tools=tools,
     )
 
+    chat_headers = dict(headers)
+    if stateless:
+        chat_headers["X-Harness-Interaction-Mode"] = "stateless"
+
     def exchange():
-        result = c.post("/v1/chat/completions", headers=headers, json=payload)
+        result = c.post("/v1/chat/completions", headers=chat_headers, json=payload)
         assert result.is_success, result.text
         decoder = SSEDecoder()
         events = [parse_provider_event(item) for item in decoder.feed(result.text)]

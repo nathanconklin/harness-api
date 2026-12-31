@@ -347,6 +347,73 @@ def check_tools(config, settings):
     return frozenset(names)
 
 
+def public_item(method, params, summary):
+    """Project only documented public fields. Never forward an item or its content wholesale."""
+    if summary is None or not isinstance(params, dict):
+        return None
+    item = params.get("item", {})
+    if not isinstance(item, dict):
+        return None
+    delta = method in ("item/reasoning/summaryPartAdded", "item/reasoning/summaryTextDelta")
+    iid = params.get("itemId") if delta else item.get("id")
+    if not all(
+        isinstance(x, str) and 0 < len(x) <= 256
+        for x in (iid, params.get("turnId"), params.get("threadId"))
+    ):
+        return None
+    out = {key: params[key] for key in ("threadId", "turnId")}
+    if delta and summary != "none":
+        index = params.get("summaryIndex")
+        if type(index) is not int or not 0 <= index < 1024:
+            return None
+        out.update(itemId=iid, summaryIndex=index)
+        if method == "item/reasoning/summaryTextDelta":
+            text = params.get("delta")
+            if not isinstance(text, str) or len(text) > 1048576:
+                return None
+            out["delta"] = text
+    elif (
+        method in ("item/started", "item/completed")
+        and item.get("type") == "reasoning"
+        and summary != "none"
+    ):
+        out["item"] = dict(type="reasoning", id=iid)
+        if method == "item/completed":
+            parts = item.get("summary")
+            if (
+                not isinstance(parts, list)
+                or len(parts) > 1024
+                or not all(isinstance(p, str) for p in parts)
+                or sum(map(len, parts)) > 1048576
+            ):
+                return None
+            out["item"]["summary"] = parts
+    elif (
+        method == "item/completed"
+        and item.get("type") == "agentMessage"
+        and item.get("phase") == "commentary"
+    ):
+        moderation = item.get("moderation")
+        if moderation is not None and (
+            not isinstance(moderation, dict) or moderation.get("moderated") is not False
+        ):
+            return None
+        display = (moderation or {}).get("display")
+        if (
+            item.get("questions") not in (None, [])
+            or not isinstance(item.get("text"), str)
+            or len(item["text"]) > 1048576
+            or item.get("display") is not None
+            or display is not None
+            and (not isinstance(display, dict) or display.get("mode") != "show")
+        ):
+            return None
+        out["item"] = dict(type="agentMessage", id=iid, phase="commentary", text=item["text"])
+    else:
+        return None
+    return dict(method=method, params=out)
+
+
 class AppSubmission(Submission):
     """Authorize each steer at UserPromptSubmit, never as a new prompt."""
 
@@ -356,6 +423,8 @@ class AppSubmission(Submission):
         self.steers = {}
         self.thread_request = None
         self.config_reads = {}
+        self.summary = None
+        self.requests = {}
 
     def prepare_rpc(self, packet):
         method = packet["method"]
@@ -387,9 +456,12 @@ class AppSubmission(Submission):
                 raise ValueError("Unexpected turn input")
             text = items[0]["text"]
             if method == "turn/start":
-                if set(params) - {"threadId", "input", "effort"}:
+                if set(params) - {"threadId", "input", "effort", "summary"} or (
+                    "summary" in params and params["summary"] not in ("none", "auto", "concise", "detailed")
+                ):
                     raise ValueError("Unexpected turn overrides")
                 self.prepare(text)
+                self.summary = params.get("summary")
             else:
                 if set(params) - {"threadId", "input", "expectedTurnId", "clientUserMessageId"}:
                     raise ValueError("Unexpected steering overrides")
@@ -401,10 +473,13 @@ class AppSubmission(Submission):
                 )
         elif method not in ("initialize", "initialized", "account/read"):
             raise ValueError("Unsupported operation")
+        if "id" in packet:
+            self.requests[packet["id"]] = method
         return True
 
     def observe(self, packet):
         if "method" not in packet:
+            method = self.requests.pop(packet["id"], None)
             read = self.config_reads.pop(packet["id"], None)
             if read:
                 result = packet.get("result") or {}
@@ -427,10 +502,32 @@ class AppSubmission(Submission):
                 self.resume = thread["sessionId"]
                 if self.session and self.session != self.resume:
                     raise ValueError("Thread mismatch")
+                result = packet["result"]
+                packet["result"] = dict(
+                    thread=dict(id=self.thread, sessionId=self.resume),
+                    model=result["model"],
+                    cwd=result["cwd"],
+                    approvalPolicy=result["approvalPolicy"],
+                    sandbox={
+                        key: result["sandbox"][key]
+                        for key in ("type", "networkAccess")
+                        if key in result["sandbox"]
+                    },
+                )
+            elif method == "turn/start":
+                packet["result"] = {"turn": {"id": packet["result"]["turn"]["id"]}}
+            elif method == "account/read":
+                account = packet["result"].get("account") or {}
+                packet["result"] = {"account": {"type": account.get("type")}}
+            elif method == "initialize":
+                packet["result"] = {}
+            elif method == "turn/steer":
+                packet["result"] = {"turnId": packet["result"].get("turnId")}
         elif packet["method"] == "turn/completed":
             p = packet["params"]
             if p["threadId"] == self.thread and p["turn"]["id"] == self.turn:
                 self.turn = None
+                self.summary = None
                 self.steers.clear()
 
     def handle_hook(self, req):
@@ -579,21 +676,77 @@ async def app_stdio(argv, reader, submission, pending):
                 continue
             if "method" in packet:
                 method = packet["method"]
-                if method in ("item/started", "item/completed"):
-                    params = packet["params"]
-                    item = params["item"]
-                    if item["type"] == "webSearch":
+                # Signal buffered answer generation without forwarding unvalidated output.
+                if method == "item/agentMessage/delta":
+                    params = packet.get("params")
+                    if (
+                        isinstance(params, dict)
+                        and isinstance(params.get("delta"), str)
+                        and params["delta"].strip()
+                        and all(
+                            isinstance(params.get(k), str) and 0 < len(params[k]) <= 256
+                            for k in ("threadId", "turnId", "itemId")
+                        )
+                    ):
+                        emit(
+                            event="rpc",
+                            packet=dict(
+                                method="harness/generation",
+                                params={k: params[k] for k in ("threadId", "turnId")},
+                            ),
+                        )
+                    continue
+                projected = public_item(method, packet.get("params"), submission.summary)
+                if projected:
+                    packet = projected
+                elif method in ("item/started", "item/completed"):
+                    params = packet.get("params")
+                    item = params.get("item") if isinstance(params, dict) else None
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "webSearch":
+                        packet = {"method": method}
                         packet["params"] = {
                             k: params[k]
                             for k in ("threadId", "turnId", "startedAtMs", "completedAtMs")
                             if k in params
                         }
                         packet["params"]["item"] = search_item(item)
-                    elif item["type"] != "userMessage":
+                    elif item.get("type") == "userMessage" and item.get("clientId"):
+                        content = item.get("content")
+                        if (
+                            not isinstance(content, list)
+                            or len(content) != 1
+                            or not isinstance(content[0], dict)
+                        ):
+                            continue
+                        packet = dict(
+                            method=method,
+                            params=dict(
+                                threadId=params["threadId"],
+                                turnId=params["turnId"],
+                                item=dict(
+                                    type="userMessage",
+                                    clientId=item["clientId"],
+                                    content=[
+                                        dict(type=content[0].get("type"), text=content[0].get("text"))
+                                    ],
+                                ),
+                            ),
+                        )
+                    else:
                         continue
                 elif method in ("turn/started", "turn/completed"):
                     # Full turn snapshots can repeat all the unfiltered items.
-                    packet["params"]["turn"].pop("items", None)
+                    params = packet["params"]
+                    turn = params["turn"]
+                    packet = dict(
+                        method=method,
+                        params=dict(
+                            threadId=params["threadId"],
+                            turn={k: turn[k] for k in ("id", "status", "error") if k in turn},
+                        ),
+                    )
                 else:
                     continue
             submission.observe(packet)

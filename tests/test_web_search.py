@@ -687,7 +687,8 @@ def test_qualification_requires_an_observed_call():
 
 
 @pytest.mark.parametrize("failure", [None, "plan"])
-def test_batch_qualification_is_atomic(env, monkeypatch, tmp_path, failure):
+@pytest.mark.parametrize("version", ["0.179.0", "0.180.0", "1.0.0"])
+def test_batch_qualification_is_atomic(env, monkeypatch, tmp_path, failure, version):
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -701,9 +702,7 @@ def test_batch_qualification_is_atomic(env, monkeypatch, tmp_path, failure):
     cfg.data_root.mkdir()
     cfg.runtime_root.mkdir(exist_ok=True)
     cfg.isolation.qualification = tmp_path / "base.json"
-    report = dict(
-        transport="codex-app-server", version="0.179.0", launcher_sha256="a", executable_sha256="b"
-    )
+    report = dict(transport="codex-app-server", version=version, launcher_sha256="a", executable_sha256="b")
     registry = SimpleNamespace(available=lambda route: True, reports={CODEX: report})
     monkeypatch.setattr(q, "Registry", lambda cfg: registry)
     monkeypatch.setattr(q, "identity", lambda cfg, report: "pin")
@@ -1194,7 +1193,8 @@ def test_search_host_pin(env, tmp_path):
         verified_host_hash(cfg)
 
 
-def test_real_qualified_record_binding(env, monkeypatch, tmp_path):
+@pytest.mark.parametrize("version", ["0.179.0", "0.180.0", "0.181.0", "1.2.3"])
+def test_real_qualified_record_binding(env, monkeypatch, tmp_path, version):
     from harness_api.adapters import identity
     from harness_api.search import native
 
@@ -1208,7 +1208,7 @@ def test_real_qualified_record_binding(env, monkeypatch, tmp_path):
     values = ("mock-codex", "high", "normal", "live")
     key = native.qualification_key(strategy.pin, *values)
     monkeypatch.setitem(
-        svc.router.registry.reports, CODEX, dict(transport="codex-app-server", version="0.179.0")
+        svc.router.registry.reports, CODEX, dict(transport="codex-app-server", version=version)
     )
     strategy.records[key] = dict(
         schema_version=1,
@@ -1225,6 +1225,9 @@ def test_real_qualified_record_binding(env, monkeypatch, tmp_path):
     assert strategy.capabilities(CODEX, *values) is None
     strategy.records[key]["effective_mode_verified"] = True
     assert strategy.capabilities(CODEX, *values).observability == "actions"
+    strategy.records[key]["version"] = "0.178.0"
+    assert strategy.capabilities(CODEX, *values) is None
+    strategy.records[key]["version"] = version
     strategy.records[key]["evidence"] = dict(
         structured_results=True,
         result_titles=True,
@@ -1381,3 +1384,31 @@ def test_qualification_probe_is_disposable(env, search, controller, tmp_path, mo
     assert check_answer(events, "3.13.0", "2024-10-07") == 1
     assert set(controller.allowed) == {"harness_progress"}
     assert not svc.db.sql("SELECT * FROM conversations").fetchone()
+
+
+def test_stateless_research_without_uploads(env, chatbot_key, chatbot_tools):
+    api, svc, _, _ = env
+    auth, _ = chatbot_key
+    headers = {**auth, "X-Harness-Interaction-Mode": "stateless"}
+    native = {"function_calling": "native"}
+    web, docs, python = chatbot_tools[:2], chatbot_tools[2:4], chatbot_tools[4:]
+    for tools in [python, web + python, docs + python, chatbot_tools]:
+        result = chat(api, prompt="[web]", headers=headers, tools=tools, params=native, stream=True)
+        assert result.is_success, result.text
+        enabled = tools[0] == web[0]
+        assert result.headers["x-harness-web-search-mode"] == ("live" if enabled else "disabled")
+        if enabled:
+            assert any(e["type"] == "web_search.completed" for e in history(api, result, auth))
+        run = svc.db.run(result.headers["x-harness-run-id"])
+        assert run["tools"] == [tool for tool in tools if tool not in web]
+    malformed = dict(python[0], function=dict(python[0]["function"], parameters={"type": "object"}))
+    for tools in [web, python * 2, web[:1] + python, docs[:1] + python, web + [malformed], [malformed]]:
+        assert chat(api, headers=headers, tools=tools, params=native).status_code == 400
+    assert chat(api, headers=auth, tools=web + python, params=native).status_code == 400
+    assert (
+        chat(
+            api, headers=headers, tools=web + python, params=native, features={"web_search": False}
+        ).status_code
+        == 400
+    )
+    assert len(svc.router.registry.commands) == 4

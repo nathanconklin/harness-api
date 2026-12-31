@@ -43,6 +43,8 @@ SEARCH_SCOPES = {
     "search:sources:read",
 }
 SCOPES |= SEARCH_SCOPES
+SCOPES.add("settings:override_summary")
+SUMMARY_LEVELS = ("none", "auto", "concise", "detailed")
 
 
 def profile():
@@ -154,6 +156,7 @@ class Limits(Strict):
     restore: PositiveInt = 120
     shutdown: PositiveInt = 15
     wait: PositiveInt = 300
+    text_idle: int = Field(default=300, ge=1, le=7200, strict=True)
     tool: PositiveInt = 300
     normal: PositiveInt = 1800
     plan: PositiveInt = 3600
@@ -224,7 +227,20 @@ class WebSearch(Strict):
         return self
 
 
+class CodexReasoning(Strict):
+    # The reviewed text report must also qualify this feature for the selected effort.
+    enabled: bool = Field(default=True, strict=True)
+    default_summary: Literal["none", "auto", "concise", "detailed"] = "detailed"
+    allow_summary_override: bool = Field(default=True, strict=True)
+    application_summary_override: bool = Field(default=False, strict=True)
+    public_commentary: bool = Field(default=True, strict=True)
+    max_public_text_bytes: int = Field(default=1048576, ge=1, le=1048576, strict=True)
+    max_public_updates: int = Field(default=8192, ge=1, le=8192, strict=True)
+    coalesce_ms: int = Field(default=75, ge=1, le=1000, strict=True)
+
+
 class Settings(Strict):
+    codex_reasoning: CodexReasoning = CodexReasoning()
     # No declaration on an upgrade preserves the historical outbound policy.
     web_search: WebSearch = WebSearch(mode="disabled", allowed_modes={"disabled"})
     project_root: Path = Field(default_factory=Path.cwd)

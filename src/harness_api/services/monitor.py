@@ -199,6 +199,17 @@ class Monitor:
             pending = self.db.pending(cid)
             run = pending[0] if pending else None
             status = item["run_status"]
+            if status in ("awaiting_input", "awaiting_permission") and run.get("interaction_id"):
+                interaction = self.db.interaction(run["interaction_id"], who.owner)
+                item["waiting_for"] = {
+                    "client_tool": "tool",
+                    "question": "answer",
+                    "permission": "approval",
+                    "plan_revision": "approval",
+                }.get(interaction["kind"])
+                item["wait_expires_at"] = utc(
+                    run.get("tool_result_due") or interaction.get("review_expires_at")
+                )
             state = item["state"]
             display = {"busy": "working", "restoring": "starting"}.get(state, state)
             if state not in ("starting", "restoring", "stopping"):

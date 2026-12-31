@@ -243,7 +243,8 @@ class Sessions:
     def signature(self, r):
         adapter = r["adapter"]
         harness = self.cfg.harnesses[adapter]
-        effective = r["effective"]
+        effective = r["effective"].copy()
+        effective.pop("reasoning_summary", None)
         tool_policy = None
         if adapter == "codex":
             features = self.router.registry.features(r["model"])

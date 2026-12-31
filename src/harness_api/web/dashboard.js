@@ -139,14 +139,19 @@ function timeline(row) {
   });
   return line;
 }
+function statusLabel(r) {
+  return r.status==="waiting" && r.waiting_for ? "Waiting for "+r.waiting_for : title(r.status);
+}
 function describe(r) {
   const dl=node("dl","");
-  const fields = {Identifier:r.id,Status:title(r.status),Started:date(r.started_at),Stopped:date(r.stopped_at),
+  const fields = {Identifier:r.id,Status:statusLabel(r),Started:date(r.started_at),Stopped:date(r.stopped_at),
     Elapsed:duration(r.elapsed_seconds)};
   if(r.external) fields.Activity="Unknown · read-only terminal";
   else Object.assign(fields,{Model:r.model,Session:r.session_id,Run:r.run_id,Work:r.run_status,
     Mode:r.mode,Queued:r.queued,"Idle deadline":date(r.idle_deadline_at),
     Shutdown:r.last_shutdown_reason,Recovery:r.recovery_outcome});
+  if(r.waiting_for) fields.Worker=r.session_id?"Active":"Stopped";
+  if(r.wait_expires_at) fields["Wait expires"]=date(r.wait_expires_at);
   if(r.session_pool) fields.Pool=title(r.session_pool);
   if(r.session_id) Object.assign(fields,{Lifecycle:r.automatic_cleanup?"Single-use":"Interactive",
     "Worker memory":memory(r.memory_bytes),Reclaimable:r.reclaimable?"Yes":"No"});
@@ -201,7 +206,7 @@ function render() {
     const name=node("span","name",nameOf(r));
     name.append(node("span",r.session_pool==="visual"?"visual-id":"id",
       (r.session_pool==="visual"?"Visual · ":"")+short(r.id)));
-    row.append(name,node("span","badge "+r.status,title(r.status)),node("span","number",stamp(r.started_at)),
+    row.append(name,node("span","badge "+r.status,statusLabel(r)),node("span","number",stamp(r.started_at)),
       node("span","number",duration(r.elapsed_seconds)),node("span","number",duration(r.idle_remaining_seconds)),
       timeline(r),node("span","dim","›"));
     row.onclick=()=>{ selected=r.id; el("notice").textContent="";describe(r); el("drawer").showModal(); };

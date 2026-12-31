@@ -24,6 +24,8 @@ CREATE INDEX IF NOT EXISTS ownership ON conversations(owner,modified);
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,
     status TEXT,kid TEXT,created REAL,data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS run_order ON runs(cid,status,created);
+CREATE INDEX IF NOT EXISTS tool_wait_deadlines ON runs(json_extract(data,'$.tool_result_due'))
+    WHERE status='awaiting_input';
 CREATE TABLE IF NOT EXISTS interactions(id TEXT PRIMARY KEY,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,
     rid TEXT REFERENCES runs(id) ON DELETE CASCADE,status TEXT,data TEXT);
 CREATE TABLE IF NOT EXISTS outputs(id TEXT PRIMARY KEY,cid TEXT REFERENCES conversations(id) ON DELETE CASCADE,

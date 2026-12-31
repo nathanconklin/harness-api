@@ -11,6 +11,16 @@ event_retention_days: null
 conversation_retention_days: null
 log_level: INFO
 goal_checks: []
+# Only active after a reviewed Codex App Server text qualification.
+codex_reasoning:
+  enabled: true
+  default_summary: detailed
+  allow_summary_override: true
+  application_summary_override: true
+  public_commentary: true
+  max_public_text_bytes: 1048576
+  max_public_updates: 8192
+  coalesce_ms: 75
 # Unconfigured upgrades and this unapproved template keep search off.
 # After authorization, web_search: {version: 1} selects native live automatic
 # search. Qualify each combination and grant device scopes separately.
@@ -68,6 +78,7 @@ limits:
   restore: 120
   shutdown: 15
   wait: 300
+  text_idle: 300
   normal: 1800
   plan: 3600
   goal: 7200
@@ -105,7 +116,7 @@ key_policies:
   personal:
     scopes: [dashboard:read, dashboard:host, models:read, conversations:read, conversations:write, conversations:delete, conversations:export,
       conversations:import, files:read, files:write, runs:execute, runs:steer, runs:control, interactions:answer,
-      permissions:decide, plans:approve, settings:override_model, settings:override_effort, sessions:control]
+      permissions:decide, plans:approve, settings:override_model, settings:override_effort, settings:override_summary, sessions:control]
     allowed_routes: [harness-api-codex, harness-api-codex-image]
     max_concurrent_runs: 2
     max_goal_seconds: 7200

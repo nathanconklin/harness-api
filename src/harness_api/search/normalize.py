@@ -44,7 +44,7 @@ def validate_chatbot_function(function, schemas):
     )
 
 
-def _bundle(tools, chatbot, native):
+def _bundle(tools, chatbot, native, stateless):
     functions = {}
     for tool in tools:
         require(isinstance(tool, dict), param="tools")
@@ -58,7 +58,9 @@ def _bundle(tools, chatbot, native):
     if set(functions) == {"read_url"}:
         raise Fault(501, "url_read_unsupported", "Independent URL reading is unavailable.", "tools")
     require(
-        chatbot and native and set(functions) == BUNDLE,
+        chatbot
+        and native
+        and (set(functions) == BUNDLE or (stateless and set(functions) == WEB_NAMES | {"python_analysis"})),
         400,
         "search_conflict",
         "Use server search or the supported chatbot research declarations.",
@@ -73,7 +75,7 @@ def _bundle(tools, chatbot, native):
     return True
 
 
-def normalize_search(data, who, endpoint):
+def normalize_search(data, who, endpoint, *, stateless=False):
     extension = data.get("harness", {})
     explicit = "web_search" in extension
     opt = extension.pop("web_search", {})
@@ -154,15 +156,16 @@ def normalize_search(data, who, endpoint):
         require("usage" not in opt or usage == "required", 400, "search_conflict", "Conflicting usage.")
         usage = "required"
         signals.append("web_search_options")
-    if _bundle(tools, chatbot, native):
+    if _bundle(tools, chatbot, native, stateless):
         signals.append("research")
         tools = [t for t in tools if t["function"]["name"] not in WEB_NAMES]
-    if chatbot and who.application and tools:
+    if chatbot and (who.application or stateless) and tools:
+        names = {tool.get("function", tool)["name"] for tool in tools}
         require(
-            native and len(tools) == len(CLIENT_SCHEMAS),
+            native and (names == CLIENT_SCHEMAS.keys() or (stateless and names == {"python_analysis"})),
             400,
             "invalid_tool",
-            "Use the complete chatbot document or research bundle.",
+            "Use the supported chatbot research tools.",
             "tools",
         )
     if "tools" in data:

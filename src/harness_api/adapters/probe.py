@@ -56,7 +56,7 @@ async def startup_check(registry, effective, *, trace=None):
                         answer.append(event["text"])
                     else:
                         require(
-                            event["type"] == "activity",
+                            event["type"] in ("activity", "summary_done"),
                             502,
                             "unexpected_event",
                             "Codex requested interaction during startup.",

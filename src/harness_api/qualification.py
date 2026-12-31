@@ -26,6 +26,7 @@ from .config import (
     CODEX_DEFAULT_IMAGE,
     CODEX_DEFAULT_MODEL,
     IMAGE,
+    SUMMARY_LEVELS,
     Loader,
     Settings,
 )
@@ -203,6 +204,7 @@ def qualify_image(path, ask):
         image_generator=h.image_generator,
     )
     image_report.pop("evidence", None)
+    image_report.pop("reasoning", None)
     reports[IMAGE] = image_report
 
     async def check():
@@ -236,7 +238,7 @@ def qualify_image(path, ask):
     )
     credential_profile(cfg)
     image_report.update(live_verified=True, evidence={"image": result})
-    target = private / ("qualification-" + secrets.token_hex(8) + ".json")
+    target = cfg.isolation.qualification.parent / ("qualification-" + secrets.token_hex(8) + ".json")
     atomic(target, encode(reports).encode())
     try:
         data = yaml.load(initial, Loader=Loader)
@@ -254,6 +256,49 @@ def qualify_image(path, ask):
             target.unlink(missing_ok=True)
         raise
     print(f"Image qualification saved. Start Harness API to use {IMAGE}.")
+
+
+async def reasoning_probe(cfg, root, model, effort, level):
+    """A single disposable, search-disabled turn. Retain measurements only."""
+    workspace = root / "workspace"
+    workspace.mkdir(mode=0o700)
+    n = 101 + secrets.randbelow(800)
+    run = dict(
+        mode="normal",
+        startup_check=True,
+        effective=dict(underlying_model=model, reasoning_effort=effort, reasoning_summary=level),
+        prompt=f"Without tools or search, calculate the sum of the first {n} positive odd integers. "
+        "Verify it independently and give only the integer as your final answer.",
+    )
+    conversation = {"history": [], "plans": []}
+    driver = driver_type(cfg, CODEX)(cfg, CODEX, workspace, [])
+    try:
+        async with codex_deadline(driver, cfg.limits.startup + 120):
+            await driver.start(conversation, run)
+            answer = []
+            async for event in driver.turn(conversation, run):
+                require(
+                    event["type"] in ("text", "activity", "summary_done"), 502, "unexpected_interaction"
+                )
+                if event["type"] == "text":
+                    answer.append(event["text"])
+            require(
+                "".join(answer).strip() == str(n * n) and not list(workspace.iterdir()), 502, "probe_failed"
+            )
+            stats = run.get("public_activity", {})
+            return dict(
+                accepted=True,
+                native_summary_observed=bool(stats.get("summary_updates")),
+                incremental_delivery_observed=bool(stats.get("incremental")),
+                section_boundaries_observed=bool(stats.get("part_added")),
+                public_commentary_observed=bool(stats.get("commentary_updates")),
+                summary_updates=stats.get("summary_updates", 0),
+                summary_bytes=stats.get("summary_bytes", 0),
+                first_summary_ms=stats.get("first_summary_ms"),
+                truncated=bool(stats.get("truncated")),
+            )
+    finally:
+        await driver.close()
 
 
 async def collect(cfg, root, image):
@@ -325,6 +370,17 @@ async def collect(cfg, root, image):
                         ),
                     )
                 results["text"].append(evidence)
+                if cfg.codex_reasoning.enabled and h.text_transport == "codex-app-server":
+                    rows = results.setdefault("reasoning", {}).setdefault(name, {})[effort] = {}
+                    for level in SUMMARY_LEVELS:
+                        print(f"Checking public summaries ({level})…", flush=True)
+                        with tempfile.TemporaryDirectory(dir=root) as folder:
+                            try:
+                                rows[level] = await reasoning_probe(cfg, Path(folder), name, effort, level)
+                            except (Fault, OSError, ValueError, TimeoutError):
+                                rows[level] = dict(accepted=False)
+                                print(f"Summary check did not pass ({level}).", flush=True)
+                    reports[CODEX]["reasoning"] = results["reasoning"]
         if results["text"] and all(item.get("native_resume") is True for item in results["text"]):
             results["resume"] = "passed"
         else:
@@ -406,6 +462,22 @@ async def vision_test(cfg, root):
         await driver.close()
 
 
+def codex_version(binary, credential, folder):
+    version = subprocess.run(
+        [str(binary), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        cwd=folder,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(credential), "CODEX_HOME": str(credential)},
+        check=False,
+    )
+    require(version.returncode == 0, 400, "unknown_version", "Codex version check failed.")
+    match = re.fullmatch(r"codex-cli ([0-9]+\.[0-9]+\.[0-9]+(?:[-.][\w.-]+)?)", version.stdout.strip())
+    require(match, 400, "unknown_version", "Check the Codex CLI version.")
+    return match[1]
+
+
 def guided(base, data, ask):
     from .startup_setup import private_dir
 
@@ -464,18 +536,7 @@ def guided(base, data, ask):
             "login_required",
             f"Log in from WSL with CODEX_HOME={shlex.quote(str(credential))} {shlex.quote(str(binary))} -c 'cli_auth_credentials_store=\"file\"' login and retry.",
         )
-    version = subprocess.run(
-        [str(binary), "--version"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        cwd=folder,
-        env={"PATH": "/usr/bin:/bin", "HOME": str(credential), "CODEX_HOME": str(credential)},
-        check=False,
-    )
-    require(version.returncode == 0, 400, "unknown_version", "Codex version check failed.")
-    match = re.fullmatch(r"codex-cli ([0-9]+\.[0-9]+\.[0-9]+(?:[-.][\w.-]+)?)", version.stdout.strip())
-    require(match, 400, "unknown_version", "Check the Codex CLI version.")
+    version = codex_version(binary, credential, folder)
     print("Use the exact CLI model IDs, including capitalization. Display names can differ.")
 
     def ask_efforts(name):
@@ -546,6 +607,16 @@ def guided(base, data, ask):
         "(including steering for App Server)",
     )
     print("These tests send multiple live requests per model, plus interaction and vision checks.")
+    if (h.get("text_transport") or "codex-app-server") == "codex-app-server":
+        policy = data.setdefault("codex_reasoning", {"application_summary_override": True})
+        if policy.get("enabled", True):
+            turns = len(SUMMARY_LEVELS) * sum(len(row["efforts"]) for row in models.values())
+            print(
+                f"Includes {turns} additional disposable public summary checks. "
+                f"Default {policy.get('default_summary', 'detailed')}. "
+                f"Application key summary overrides {bool(policy.get('application_summary_override', False) and policy.get('allow_summary_override', True))}. "
+                "Public activity and outputs follow conversation retention."
+            )
     if image:
         print(
             "Includes a real image generation test using additional capacity. Codex controls the generator."
@@ -560,7 +631,7 @@ def guided(base, data, ask):
     h.update(
         text_transport=h.get("text_transport") or "codex-app-server",
         executable={"wsl2": str(binary)},
-        qualified_version=match[1],
+        qualified_version=version,
         credential_ref=str(credential),
         default_model=model,
         default_reasoning_effort=efforts[0],
@@ -577,7 +648,7 @@ def guided(base, data, ask):
     print(
         json.dumps(
             {
-                "version": match[1],
+                "version": version,
                 "models": models,
                 "declared_image_generator": image or None,
                 "results": evidence,

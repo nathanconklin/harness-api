@@ -8,12 +8,17 @@ import os
 import socket
 from pathlib import Path
 
+TUNNEL_IDLE_SECONDS = 7200
 ALLOWED = {"chatgpt.com", "api.openai.com", "auth.openai.com"}
 
 
-async def pump(reader, writer):
+async def pump(reader, writer, idle):
     try:
         while block := await reader.read(65536):
+            # Encrypted traffic only proves tunnel liveness. The worker separately
+            # enforces its model-progress deadline, even on a busy connection.
+            if not idle.expired():
+                idle.reschedule(asyncio.get_running_loop().time() + TUNNEL_IDLE_SECONDS)
             writer.write(block)
             await writer.drain()
     finally:
@@ -42,8 +47,10 @@ async def relay(reader, writer):
             remote, out = await asyncio.open_connection(records[0][4][0], 443)
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
-        async with asyncio.timeout(7200):
-            await asyncio.gather(pump(reader, out), pump(remote, writer), return_exceptions=True)
+        async with asyncio.timeout(TUNNEL_IDLE_SECONDS) as idle:
+            await asyncio.gather(
+                pump(reader, out, idle), pump(remote, writer, idle), return_exceptions=True
+            )
     except (OSError, TimeoutError, ValueError):
         pass
     finally:

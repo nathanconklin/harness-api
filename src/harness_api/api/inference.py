@@ -7,12 +7,14 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..common import Fault, encode, fields, parse, require
-from ..routing import one
+from ..routing import one, requested_summary
 from ..search.evidence import PUBLIC_EVENTS, project
 from ..search.normalize import CLIENT_SCHEMAS, normalize_search, validate_chatbot_function
 from ..search.policy import resolve_search
+from ..services.activity import responses_summaries
 from ..services.contracts import response_contract, schema_contract
 from ..services.runs import public_run
+from ..services.text_stream import TextStream
 
 router = APIRouter()
 
@@ -135,10 +137,20 @@ async def submit(request, data, endpoint, path_id=None):
         request.headers.get("x-harness-underlying-model"),
         version(request),
     ]
+    idle = request.headers.get("x-harness-text-idle-seconds")
+    streaming = endpoint in ("chat", "responses") and path_id is None and data.get("stream") is True
+    if idle is not None:
+        require(
+            streaming and idle.isascii() and idle.isdecimal() and len(idle) <= 4 and 1 <= int(idle) <= 7200,
+            param="X-Harness-Text-Idle-Seconds",
+        )
+        identity.append({"text_idle_seconds": int(idle)})
     if inline:
         identity.append("search-evidence")
     if session_mode := request.headers.get("x-harness-session-mode"):
         identity.append(session_mode)
+    if interaction_mode := request.headers.get("x-harness-interaction-mode"):
+        identity.append({"interaction_mode": interaction_mode})
     ext = data.get("harness", {})
     if (
         isinstance(ext, dict)
@@ -154,12 +166,23 @@ async def submit(request, data, endpoint, path_id=None):
     normalized = data.copy()
     if "harness" in data and isinstance(ext, dict):
         normalized["harness"] = ext.copy()
+
+    def create():
+        ticket = dispatch(request, normalized, endpoint, path_id)
+        if streaming:
+            run = svc.db.run(ticket["rid"], who.owner)
+            if run["mode"] == "normal":
+                seconds = int(idle) if idle else svc.cfg.limits.text_idle
+                run["text_idle_seconds"] = ticket["text_idle_seconds"] = seconds
+                svc.db.put_run(run)
+        return ticket
+
     with svc.db.tx():
         ticket, duplicate = svc.db.dedup(
             who.ledger_owner,
             key(request),
             identity,
-            lambda: dispatch(request, normalized, endpoint, path_id),
+            create,
         )
         if duplicate:
             if ticket.get("include_sources"):
@@ -167,6 +190,8 @@ async def submit(request, data, endpoint, path_id=None):
             svc.db.conversation_for(who, ticket["cid"])
             run = svc.db.run(ticket["rid"], who.owner)
             svc.router.revalidate(who, run)
+            if ticket["oid"] == run["output_id"]:
+                svc.check_tool_deadline(run)
         if inline:
             svc.steering.readable(who, ticket["rid"], ticket["cid"])
             ticket = dict(ticket, inline_evidence=True)
@@ -182,6 +207,18 @@ def dispatch(request, data, endpoint, path_id=None):
     previous = data.get("previous_response_id")
     conversation = data.get("conversation")
     session_mode = headers.get("x-harness-session-mode")
+    interaction_mode = headers.get("x-harness-interaction-mode")
+    if interaction_mode:
+        require(
+            "conversation" not in data
+            and "previous_response_id" not in data
+            and "conversation_id" not in ext
+            and "x-harness-conversation-id" not in headers,
+            400,
+            "invalid_interaction_mode",
+            "Send history or the original tool call without a conversation binding.",
+            "X-Harness-Interaction-Mode",
+        )
     if session_mode:
         require(
             not path_id
@@ -250,7 +287,15 @@ def dispatch(request, data, endpoint, path_id=None):
         fields(ext, {"underlying_model", "reasoning_effort", "conversation_id", "adapter"})
         prompt = data.get("prompt")
     else:
-        search = normalize_search(data, who, endpoint)
+        if endpoint == "responses" and "reasoning_summary" in ext:
+            require(
+                isinstance(data.get("reasoning"), dict) and "summary" in data["reasoning"],
+                400,
+                "unsupported_parameter",
+                "Use reasoning.summary for Responses.",
+                "harness.reasoning_summary",
+            )
+        search = normalize_search(data, who, endpoint, stateless=interaction_mode == "stateless")
         validate_tools(data, endpoint, chatbot=who.policy.chatbot or search.chatbot)
         normal = (
             {
@@ -376,7 +421,13 @@ def dispatch(request, data, endpoint, path_id=None):
         data["_images"] = images
         if instructions:
             data["instructions"] = "\n".join(instructions + [data.get("instructions", "")])
-        if cid and not history and not prompt.startswith("/") and not ext and not path_id:
+        if (
+            cid
+            and not history
+            and not prompt.startswith("/")
+            and not (ext.keys() - {"reasoning_summary"})
+            and not path_id
+        ):
             waiting = svc.db.pending(cid)
             if waiting and waiting[0]["status"] == "awaiting_input":
                 i = svc.db.interaction(waiting[0]["interaction_id"], who.owner)
@@ -437,6 +488,7 @@ def dispatch(request, data, endpoint, path_id=None):
         getattr(request.state, "prepared", None),
         search=search,
         session_mode=session_mode,
+        interaction_mode=interaction_mode,
     )
 
 
@@ -466,8 +518,17 @@ def check_search_continuation(svc, who, run, search, finish):
 
 def validate_continuation(request, data, run):
     ext = data.get("harness", {})
-    fields(ext, {"adapter", "conversation_id", "underlying_model", "reasoning_effort"}, "harness.")
-    fields(data.get("reasoning", {}), {"effort"}, "reasoning.")
+    fields(
+        ext,
+        {"adapter", "conversation_id", "underlying_model", "reasoning_effort", "reasoning_summary"},
+        "harness.",
+    )
+    reasoning = data.get("reasoning", {})
+    fields(reasoning, {"effort", "summary"}, "reasoning.")
+    summary = requested_summary(ext, reasoning)
+    if summary is not None:
+        request.state.who.need("settings:override_summary")
+        require(request.app.state.runs.cfg.codex_reasoning.allow_summary_override, 403, "override_denied")
     selected = one(
         [ext.get("underlying_model"), request.headers.get("x-harness-underlying-model")], "underlying_model"
     )
@@ -480,8 +541,10 @@ def validate_continuation(request, data, run):
         "reasoning_effort",
     )
     require(
-        selected in (None, run["effective"]["underlying_model"])
+        request.headers.get("x-harness-interaction-mode") == run.get("interaction_mode")
+        and selected in (None, run["effective"]["underlying_model"])
         and effort in (None, run["effective"]["reasoning_effort"])
+        and summary in (None, run["effective"].get("reasoning_summary"))
         and ext.get("adapter", run["adapter"]) == run["adapter"]
         and not data.get("_images")
         and (data.get("_schema") is None or data["_schema"] == run.get("response_schema"))
@@ -508,7 +571,7 @@ def ticket_headers(ticket):
     }
 
 
-async def wait_for_exchange(request, ticket, endpoint):
+async def wait_for_exchange(request, ticket, endpoint, *, follow_run=False):
     svc = request.app.state.runs
     who = request.state.who
     db = svc.db
@@ -520,7 +583,20 @@ async def wait_for_exchange(request, ticket, endpoint):
         if ticket.get("include_sources"):
             current.need("search:sources:read")
         events = db.events(ticket["cid"], offset)
+        # Read terminal state before yielding. A slow SSE consumer can suspend this
+        # loop while the worker commits another page and its final output together.
+        if len(events) < 100:
+            row = db.sql("SELECT data FROM outputs WHERE id=?", ticket["oid"]).fetchone()
+            if not row:
+                run = db.run(ticket["rid"], who.owner)
         for event in events:
+            if follow_run:
+                require(
+                    event["id"] == offset + 1,
+                    410,
+                    "replay_gap",
+                    "Reload the conversation to recover its output.",
+                )
             offset = event["id"]
             if (
                 ticket.get("inline_evidence")
@@ -539,14 +615,15 @@ async def wait_for_exchange(request, ticket, endpoint):
                 and event["type"] in ("web_search.started", "web_search.searching", "web_search.completed")
             ):
                 yield event["type"], event["data"]
-            if event["data"].get("output_id") == ticket["oid"] and event["type"] in (
-                "text.delta",
-                "activity.delta",
-            ):
-                yield event["type"].split(".")[0], event["data"]["text"]
+            if event["data"].get("output_id") == ticket["oid"]:
+                if event["type"] == "activity.delta":
+                    yield "activity", event["data"]
+                elif event["type"] == "activity.summary_done":
+                    yield "summary_done", event["data"]["item_id"]
+                elif event["type"] == "text.delta":
+                    yield "text", event["data"]["text"]
         if len(events) == 100:
             continue
-        row = db.sql("SELECT data FROM outputs WHERE id=?", ticket["oid"]).fetchone()
         if row:
             # Join cleanup for the matching worker even on an unmarked image
             # request. A replay cannot close a later run in this conversation.
@@ -560,21 +637,87 @@ async def wait_for_exchange(request, ticket, endpoint):
                 }
             yield "result", result
             return
-        run = db.run(ticket["rid"], who.owner)
         if run["status"] in ("failed", "cancelled"):
             await svc.sessions.finish_visual(ticket["cid"], ticket["rid"])
         if "error" in run:
             raise Fault(**run["error"])
         if run["status"] in ("interrupted", "cancelled", "paused"):
             raise Fault(409, run["status"], "Inspect run status before continuing.")
-        if time.monotonic() >= deadline:
+        # The active worker enforces the remaining mode and owner execution budget.
+        if time.monotonic() >= deadline and not (follow_run and run["status"] == "running"):
             raise Fault(504, "wait_timeout", "Check the existing run before retrying.")
+        if follow_run:
+            yield "idle", time.monotonic()
         await asyncio.sleep(0.025)
+
+
+class SummaryStream:
+    """Reconstruct standard items from persisted deltas in the shared output index space."""
+
+    def __init__(self, packet, indexes):
+        self.packet = packet
+        self.indexes = indexes
+        self.items = {}
+        self.closed = set()
+
+    def finish_part(self, iid):
+        item = self.items[iid]
+        index = len(item["summary"]) - 1
+        part = item["summary"][index]
+        part["text"] = "".join(part["text"])
+        position = dict(item_id=iid, output_index=self.indexes[iid], summary_index=index)
+        yield self.packet("response.reasoning_summary_text.done", text=part["text"], **position)
+        yield self.packet("response.reasoning_summary_part.done", part=part, **position)
+
+    def delta(self, activity):
+        iid = activity["item_id"]
+        index = activity["response_summary_index"]
+        if iid not in self.items:
+            self.indexes[iid] = len(self.indexes)
+            self.items[iid] = dict(id=iid, type="reasoning", summary=[])
+            yield self.packet(
+                "response.output_item.added", output_index=self.indexes[iid], item=self.items[iid]
+            )
+        parts = self.items[iid]["summary"]
+        position = dict(item_id=iid, output_index=self.indexes[iid], summary_index=index)
+        if index == len(parts):
+            if parts:
+                yield from self.finish_part(iid)
+            yield self.packet(
+                "response.reasoning_summary_part.added", part=dict(type="summary_text", text=""), **position
+            )
+            parts.append(dict(type="summary_text", text=[]))
+        require(
+            iid not in self.closed and index == len(parts) - 1,
+            410,
+            "replay_gap",
+            "Fetch the stored response.",
+        )
+        text = activity["text"][activity["prefix_length"] :]
+        parts[index]["text"].append(text)
+        yield self.packet("response.reasoning_summary_text.delta", delta=text, **position)
+
+    def finish(self, only=None):
+        for iid in [only] if only else self.items:
+            if iid in self.items and iid not in self.closed:
+                item = self.items[iid]
+                yield from self.finish_part(iid)
+                yield self.packet("response.output_item.done", output_index=self.indexes[iid], item=item)
+                self.closed.add(iid)
 
 
 async def stream(request, ticket, endpoint):
     r = request.app.state.runs.db.run(ticket["rid"])
     seq = 0
+    enhanced = "reasoning_summary" in r["effective"]
+    standard = responses_summaries(r)
+    svc = request.app.state.runs
+    heartbeat = svc.cfg.heartbeat_seconds
+    follow = enhanced or "text_idle_seconds" in ticket
+    observed = 0
+    last_notice = time.monotonic()
+    flush_pending = False
+    buffered = enhanced and (ticket.get("web_search") or {}).get("mode") != "live"
 
     def packet(name, /, **kwargs):
         nonlocal seq
@@ -617,13 +760,35 @@ async def stream(request, ticket, endpoint):
         yield packet("response.in_progress", response=base)
         text_started = False
         indexes = {}
+        summaries = SummaryStream(packet, indexes)
         message_index = 0
+    last_frame = time.monotonic()
     try:
-        async for kind, value in wait_for_exchange(request, ticket, endpoint):
+        async for kind, value in wait_for_exchange(request, ticket, endpoint, follow_run=follow):
+            if kind == "idle":
+                progress = svc.streams.get(ticket["oid"])
+                # Coalesce native tokens, keeping short replies byte-identical on replay.
+                if progress and progress.sequence > observed and value - last_notice >= 0.2:
+                    last_notice = value
+                    observed = progress.sequence
+                    yield f": harness-progress {observed}\n\n"
+                if flush_pending and value - last_frame >= 0.125:
+                    yield chunk({})
+                    flush_pending = False
+                    last_frame = value
+                elif value - last_frame >= heartbeat:
+                    yield ": keepalive\n\n"
+                    last_frame = value
+                continue
             if kind == "evidence":
+                if flush_pending:
+                    yield chunk({})
+                    flush_pending = False
+                last_frame = time.monotonic()
                 yield chunk({}, evidence=value)
                 continue
             if kind.startswith("web_search.") and endpoint == "responses":
+                last_frame = time.monotonic()
                 sid = value["search_id"]
                 if sid not in indexes:
                     indexes[sid] = len(indexes)
@@ -656,12 +821,34 @@ async def stream(request, ticket, endpoint):
                         item=dict(id=sid, type="web_search_call", status="completed", action=action),
                     )
                 continue
+            if kind == "summary_done":
+                if standard:
+                    for frame in summaries.finish(value):
+                        yield frame
+                continue
             if kind == "activity":
                 if endpoint == "chat":
-                    yield chunk({"reasoning_content": value})
+                    yield chunk({"reasoning_content": value["text"]})
+                    flush_pending = buffered
+                elif standard and value.get("source") == "reasoning_summary":
+                    for frame in summaries.delta(value):
+                        yield frame
+                    message_index = len(indexes)
                 elif request.headers.get("x-harness-activity") == "true":
-                    yield packet("harness.activity.delta", delta=value)
+                    yield packet(
+                        "harness.activity.delta",
+                        delta=value["text"],
+                        **({"source": value["source"]} if "source" in value else {}),
+                    )
+                else:
+                    continue
+                last_frame = time.monotonic()
                 continue
+            if standard:
+                for frame in summaries.finish():
+                    yield frame
+            flush_pending = False
+            last_frame = time.monotonic()
             if kind == "text":
                 delta = value
             else:
@@ -670,6 +857,9 @@ async def stream(request, ticket, endpoint):
                     # Expired events cannot be replayed as fresh search telemetry.
                     require(
                         message_index < len(result["output"])
+                        and all(
+                            result["output"][indexes[iid]] == item for iid, item in summaries.items.items()
+                        )
                         and result["output"][message_index]["type"] in ("message", "function_call"),
                         410,
                         "replay_gap",
@@ -783,10 +973,31 @@ async def stream(request, ticket, endpoint):
             yield packet("response.output_item.done", output_index=message_index, item=item)
             yield packet("response." + result["status"], response=result)
     except Fault as e:
+        error = e.body()
+        if e.code == "text_idle_timeout" and "text_idle_seconds" in ticket:
+            error["error"]["timeout_seconds"] = ticket["text_idle_seconds"]
         if endpoint == "chat":
-            yield "data: " + encode(e.body()) + "\n\n"
+            yield "data: " + encode(error) + "\n\n"
         else:
-            yield packet("response.failed", response=dict(base, status="failed", error=e.body()["error"]))
+            yield packet("response.failed", response=dict(base, status="failed", error=error["error"]))
+
+
+class TextResponse(StreamingResponse):
+    """Count the listener for the ASGI send lifetime, including a blocked body write."""
+
+    def __init__(self, service, oid, *args, **kwargs):
+        self.service, self.oid = service, oid
+        super().__init__(*args, **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        streams = self.service.streams
+        stream = streams.setdefault(self.oid, TextStream())
+        try:
+            with stream.listen():
+                await super().__call__(scope, receive, send)
+        finally:
+            if not stream.listeners and not stream.timer:
+                streams.pop(self.oid, None)
 
 
 async def invoke(request, endpoint):
@@ -794,9 +1005,16 @@ async def invoke(request, endpoint):
     ticket = await submit(request, data, endpoint)
     headers = ticket_headers(ticket)
     if data.get("stream"):
-        return StreamingResponse(
-            stream(request, ticket, endpoint), media_type="text/event-stream", headers=headers
-        )
+        body_stream = stream(request, ticket, endpoint)
+        if "text_idle_seconds" in ticket:
+            return TextResponse(
+                request.app.state.runs,
+                ticket["oid"],
+                body_stream,
+                media_type="text/event-stream",
+                headers=headers,
+            )
+        return StreamingResponse(body_stream, media_type="text/event-stream", headers=headers)
     try:
         async for kind, result in wait_for_exchange(request, ticket, endpoint):
             if kind == "result":

@@ -78,7 +78,7 @@ The [Images endpoint](../api.md#images-and-the-existing-chatbot) returns a base6
 
 [![The Chat stream shows “Drafting a title…” in reasoning_content and “Lights Along the Coast” in content.](13-chat-stream.png)](13-chat-stream.png)
 
-Display [public activity and the final answer](../api.md#public-activity-and-final-answers) separately. The last `reasoning_content` update also includes the answer.
+Display [public activity and the final answer](../api.md#public-activity-and-final-answers) separately. Qualified Codex summaries keep the answer separate. Legacy non-search streams can repeat the answer in `reasoning_content`.
 
 ## 14 · Remote Codex CLI
 

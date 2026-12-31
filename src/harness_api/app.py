@@ -98,10 +98,23 @@ class Gate:
                 "x-harness-turn-id",
                 "x-harness-underlying-model",
                 "x-harness-session-mode",
+                "x-harness-interaction-mode",
                 "x-harness-search-evidence",
+                "x-harness-text-idle-seconds",
                 "if-match",
             ):
                 require(len(headers.getlist(name)) <= 1, param=name)
+            if "x-harness-interaction-mode" in headers:
+                require(
+                    scope["method"] == "POST"
+                    and scope["path"] == "/v1/chat/completions"
+                    and headers["x-harness-interaction-mode"] == "stateless"
+                    and "x-harness-session-mode" not in headers,
+                    400,
+                    "invalid_interaction_mode",
+                    "Use stateless on an ordinary Codex Chat request.",
+                    "X-Harness-Interaction-Mode",
+                )
             if "x-harness-session-mode" in headers:
                 require(
                     scope["method"] == "POST"
@@ -152,6 +165,7 @@ async def maintenance(runs, monitor):
     while True:
         await asyncio.sleep(1)
         db = runs.db
+        await runs.expire_tool_waits()
         if db.clock.mono() >= next_expiry:
             db.expire_search_details()
             next_expiry = db.clock.mono() + 60
@@ -241,6 +255,7 @@ def create_app(settings, *, simulation=False, testing=False, clock=None, enrollm
             auth.mac("")
             svc = Runs(db, Router(cfg, registry), auth)
             svc.reconcile()
+            await svc.expire_tool_waits()
             app.state.runs = svc
             app.state.subscribers = {}
             app.state.pairing = dashboard.Pairing(svc, enrollment)

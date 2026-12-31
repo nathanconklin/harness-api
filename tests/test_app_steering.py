@@ -486,3 +486,35 @@ def test_qualification_requires_observable_effect(env, controller, tmp_path, mon
     else:
         with pytest.raises(Fault, match="Same-turn"):
             api.runner.run(attempt())
+
+
+@pytest.mark.parametrize(
+    "message,code",
+    [
+        ("Workspace unauthorized 401 private detail", "codex_login"),
+        ("private detail", "provider_rejected"),
+    ],
+)
+def test_account_check_sanitizes_login_failures(message, code):
+    from harness_api.adapters.rpc import Rpc
+    from harness_api.common import Fault
+
+    async def exercise():
+        channel = App()
+
+        async def reject(command):
+            request = command["packet"]
+            assert request["method"] == "account/read"
+            channel.rpc(id=request["id"], error={"code": -32603, "message": message})
+
+        channel.send = reject
+        rpc = Rpc(channel, pytest.fail, pytest.fail)
+        try:
+            with pytest.raises(Fault) as exc:
+                await rpc.request("account/read", dict(refreshToken=False))
+            assert exc.value.code == code
+            assert "private detail" not in str(exc.value)
+        finally:
+            await rpc.close()
+
+    asyncio.run(exercise())

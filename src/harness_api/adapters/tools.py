@@ -268,6 +268,9 @@ def managed_tools(cfg, run, features):
         name: tool
         for name, tool in MANAGED_TOOLS.items()
         if name not in disabled
+        and not (
+            run.get("interaction_mode") == "stateless" and name in {"harness_question", "harness_questions"}
+        )
         and (not run.get("search_probe") or name in ("harness_progress", "harness_goal_scope"))
         and run["mode"] in tool.modes
         and set(tool.features) <= set(features)

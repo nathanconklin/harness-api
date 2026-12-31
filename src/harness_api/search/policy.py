@@ -121,7 +121,8 @@ def resolve_search(router, who, request, settings, run_mode, plan=None):
     execution = request.execution or policy.execution
     require(execution == policy.execution, 403, "search_forbidden", "Execution mechanism exceeds policy.")
     backend = router.search.get(execution)
-    actual = settings["effective"]
+    actual = settings["effective"].copy()
+    actual.pop("reasoning_summary", None)
     caps = backend and backend.capabilities(
         route, actual["underlying_model"], actual["reasoning_effort"], run_mode, mode
     )

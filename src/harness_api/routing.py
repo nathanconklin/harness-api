@@ -3,7 +3,7 @@ from dataclasses import asdict
 from .adapters.steering import SCOPES
 from .adapters.tools import managed_tools
 from .common import Fault, fields, require
-from .config import CODEX, CODEX_DEFAULT_IMAGE, IMAGE, ROUTES
+from .config import CODEX, CODEX_DEFAULT_IMAGE, IMAGE, ROUTES, SUMMARY_LEVELS
 from .search.policy import describe
 from .search.registry import SearchRegistry
 
@@ -18,6 +18,44 @@ def one(values, param):
         param,
     )
     return present[0] if present else None
+
+
+def summary_levels(cfg, report, model, effort):
+    if not cfg.codex_reasoning.enabled or report.get("transport") != "codex-app-server":
+        return {}
+    rows = report
+    for key in ("reasoning", model, effort):
+        rows = rows.get(key)
+        if not isinstance(rows, dict):
+            return {}
+    levels = {
+        key: rows[key]
+        for key in SUMMARY_LEVELS
+        if isinstance(rows.get(key), dict) and rows[key].get("accepted") is True
+    }
+    return levels if "none" in levels else {}
+
+
+def default_summary(cfg, levels):
+    return next(
+        (key for key in (cfg.codex_reasoning.default_summary, "auto", "concise", "none") if key in levels),
+        None,
+    )
+
+
+def requested_summary(ext, reasoning):
+    values = []
+    for obj, key in ((ext, "reasoning_summary"), (reasoning, "summary")):
+        if key in obj:
+            require(
+                obj[key] in SUMMARY_LEVELS,
+                400,
+                "unsupported_reasoning_summary",
+                "Invalid summary level.",
+                key,
+            )
+            values.append(obj[key])
+    return one(values, "reasoning_summary")
 
 
 class Router:
@@ -61,6 +99,37 @@ class Router:
             if efforts:
                 result[name] = efforts
         return result
+
+    def summary_access(self, who):
+        return (
+            self.cfg.codex_reasoning.allow_summary_override
+            and "settings:override_summary" in who.policy.scopes
+        )
+
+    def summary_info(self, who, model, effort):
+        levels = summary_levels(self.cfg, self.registry.reports[CODEX], model, effort)
+        return dict(
+            enabled=bool(levels),
+            default=default_summary(self.cfg, levels),
+            qualified_levels=list(levels),
+            override_authorized=bool(levels) and self.summary_access(who),
+            observations={
+                level: {
+                    key: row.get(key) is True
+                    for key in (
+                        "native_summary_observed",
+                        "incremental_delivery_observed",
+                        "section_boundaries_observed",
+                        "public_commentary_observed",
+                    )
+                }
+                for level, row in levels.items()
+            },
+            public_commentary=bool(levels and self.cfg.codex_reasoning.public_commentary),
+            chat_field="reasoning_content",
+            responses_opt_in=True,
+            final_answer_echo=not levels,
+        )
 
     def capabilities(self, who):
         models = []
@@ -139,6 +208,27 @@ class Router:
                     else "reviewed_plan",
                 )
             )
+            if route == CODEX:
+                entry = models[-1]
+                for variant in entry["underlying_models"]:
+                    variant["reasoning_summary"] = {
+                        effort: self.summary_info(who, variant["id"], effort)
+                        for effort in variant["efforts"]
+                    }
+                default = h.models[h.default_model].default_effort or h.default_reasoning_effort
+                entry["reasoning_summary"] = next(
+                    (
+                        v["reasoning_summary"][default]
+                        for v in entry["underlying_models"]
+                        if v["id"] == h.default_model and default in v["efforts"]
+                    ),
+                    {"enabled": False},
+                )
+                entry["override_permissions"]["reasoning_summary"] = any(
+                    cap["override_authorized"]
+                    for v in entry["underlying_models"]
+                    for cap in v["reasoning_summary"].values()
+                )
         return dict(
             execution_profile=self.cfg.execution_profile,
             session_idle_timeout_seconds=self.cfg.session_idle_timeout_seconds,
@@ -160,7 +250,15 @@ class Router:
         ext = body.get("harness", {})
         fields(
             ext,
-            {"adapter", "reasoning_effort", "underlying_model", "mode", "conversation_id", "attachments"},
+            {
+                "adapter",
+                "reasoning_effort",
+                "reasoning_summary",
+                "underlying_model",
+                "mode",
+                "conversation_id",
+                "attachments",
+            },
             "harness.",
         )
         route = self.canonical(body.get("model", bound or self.cfg.defaults[endpoint]))
@@ -189,7 +287,8 @@ class Router:
         require(ext.get("adapter", adapter) == adapter, param="harness.adapter")
         h = self.cfg.harnesses[adapter]
         reasoning = body.get("reasoning", {})
-        fields(reasoning, {"effort"}, "reasoning.")
+        fields(reasoning, {"effort", "summary"}, "reasoning.")
+        summary = requested_summary(ext, reasoning)
         model = one([ext.get("underlying_model"), header], "harness.underlying_model")
         effort = one(
             [body.get("reasoning_effort"), reasoning.get("effort"), ext.get("reasoning_effort")],
@@ -228,7 +327,7 @@ class Router:
             "forbidden",
             "Key cannot use this model and effort.",
         )
-        return dict(
+        settings = dict(
             model=route,
             adapter=adapter,
             requested=dict(underlying_model=model, reasoning_effort=effort),
@@ -244,11 +343,55 @@ class Router:
             provider_confirmed=False,
         )
 
+        levels = (
+            summary_levels(self.cfg, self.registry.reports[route], effective, chosen)
+            if route == CODEX
+            else {}
+        )
+        if summary is not None:
+            require(
+                summary in levels,
+                400,
+                "unsupported_reasoning_summary",
+                "Unqualified summary level.",
+                "reasoning_summary",
+            )
+            who.need("settings:override_summary")
+            require(
+                self.cfg.codex_reasoning.allow_summary_override,
+                403,
+                "override_denied",
+                "Summary override disabled.",
+            )
+            settings["requested"]["reasoning_summary"] = summary
+        if levels:
+            level = summary or default_summary(self.cfg, levels)
+            settings["effective"]["reasoning_summary"] = level
+            settings["sources"]["reasoning_summary"] = (
+                "request"
+                if summary
+                else ("configuration" if level == self.cfg.codex_reasoning.default_summary else "fallback")
+            )
+        return settings
+
     def revalidate(self, who, r):
         who.need("runs:execute")
         check = self.settings(who, {"model": r["model"], "harness": r["requested"]}, r["endpoint"])
         if check["effective"] != r["effective"]:
             # Pinned defaults may outlive a config update only while still authorized.
             e = r["effective"]
+            if "reasoning_summary" in e:
+                require(
+                    e["reasoning_summary"]
+                    in summary_levels(
+                        self.cfg,
+                        self.registry.reports[r["model"]],
+                        e["underlying_model"],
+                        e["reasoning_effort"],
+                    ),
+                    409,
+                    "settings_changed",
+                    "Summary settings changed.",
+                )
             if e["reasoning_effort"] not in self.choices(who, r["model"]).get(e["underlying_model"], []):
                 raise Fault(409, "settings_changed", "Pinned settings require review.")

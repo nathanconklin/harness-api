@@ -454,6 +454,8 @@ class CodexCLI:
                     )
                     existing = {p.name for p in root.glob("*")}
             prompt = text_input(c, r, self.fresh)
+            if r.get("interaction_mode") == "stateless":
+                prompt += "\nIf you need clarification, ask in your final assistant reply and end the turn."
             if image and self.trace:
                 # Only a disposable test may use a fixed provider hint for diagnosis.
                 prompt += (
@@ -496,9 +498,24 @@ class CodexCLI:
                     "Unexpected existing image session.",
                 )
             if not image:
-                yield {"type": "activity", "text": "Codex started working."}
+                yield {
+                    "type": "activity",
+                    "text": "Codex started working.",
+                    **({"source": "status"} if "reasoning_summary" in r["effective"] else {}),
+                }
         while True:
             ev = await self.receive()
+            if ev.get("event") == "public_activity":
+                require(
+                    self.transport == "codex-app-server"
+                    and ev["turn_id"] == self.turn_id
+                    and "reasoning_summary" in r["effective"],
+                    502,
+                    "turn_mismatch",
+                )
+                for activity in ev.pop("activities"):
+                    yield activity
+                continue
             if ev.get("event") == "web_search":
                 require(
                     ev["turn_id"] == self.turn_id and self.search_mode != "disabled", 502, "turn_mismatch"
@@ -530,13 +547,19 @@ class CodexCLI:
                     await self.result(ident, "No scope assessment is pending.")
                     continue
                 if name in self.clients:
+                    if "reasoning_summary" in r["effective"]:
+                        yield dict(type="activity", source="tool", text="Requesting a client tool.")
                     self.finish_window("interaction_pending")
                     self.pending = (ident, "client_tool")
                     yield dict(type="client_tool", name=name, arguments=args)
                     return
                 tool = self.managed[name]
                 if tool.activity:
-                    yield dict(type="activity", text=tool.activity)
+                    yield dict(
+                        type="activity",
+                        text=tool.activity,
+                        **({"source": "tool"} if "reasoning_summary" in r["effective"] else {}),
+                    )
                 outcome = await tool.handler(self.cfg, self.workspace, r, args)
                 if name == "harness_goal_scope":
                     self.scope_pending = False

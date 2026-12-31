@@ -113,6 +113,8 @@ From the project folder, run the command for your terminal.
 
 Typing `test` starts real requests, including an extra image test if selected. Review the evidence and type `approve` to save passing capabilities privately. See [first launch](docs/operations.md#first-launch) for prerequisites, certificate trust and troubleshooting. To repeat qualification, stop the session and run `.\start.ps1 -Qualify` or `./start.sh --qualify`.
 
+**After a Codex update**, Harness API keeps the approved WSL binary selected. To test the installed version with your current features, stop the app and run `./start.sh --upgrade-codex` or `.\start.ps1 -UpgradeCodex`. The switch takes effect after the live checks, approval and first dashboard render. Use `./start.sh --rollback-codex` or `.\start.ps1 -RollbackCodex` to verify and restore the previous selection. See [upgrade and rollback](docs/operations.md#upgrade-or-roll-back-codex).
+
 **To retest image generation alone**, stop the app and run `.\start.ps1 -QualifyImage` or `./start.sh --qualify-image`. This reuses valid text and isolation evidence. Type `test` for one live image request and `approve` to save a successful result. Start the app normally afterward. [Image qualification and troubleshooting](docs/operations.md#qualify-image-generation).
 
 **The application key** lives in `.env` at the configured project root. The launcher generates it on first setup or asks you to type `yes` once to register an existing key. Confirm only if you trust the file. Keep it private and preserve it through rebuilds. [Registration, deployment and rotation](docs/operations.md#application-key).
@@ -145,7 +147,7 @@ With [image generation enabled](docs/api.md#images-and-the-existing-chatbot), se
 
 ### Stream a title suggestion
 
-Send “Name this lighthouse guide.” to `POST /v1/chat/completions` with `stream: true`. Display [public activity](docs/api.md#public-activity-and-final-answers) from `choices[0].delta.reasoning_content` separately from the final answer in `choices[0].delta.content`. The last activity update includes the answer, so combining the fields would repeat it.
+Send “Name this lighthouse guide.” to `POST /v1/chat/completions` with `stream: true`. Display [public activity](docs/api.md#public-activity-and-final-answers) from `choices[0].delta.reasoning_content` separately from the final answer in `choices[0].delta.content`. [Qualified Codex App Server turns](docs/operations.md#enable-codex-public-summaries) request detailed native summaries by default, independently of `xhigh`. Commentary, progress, tool and status updates have visible labels. The enhanced path keeps the answer out of activity. Older non-search streams may repeat it.
 
 [![The Chat stream shows “Drafting a title…” in reasoning_content and “Lights Along the Coast” in content.](docs/images/13-chat-stream.png)](docs/images/13-chat-stream.png)
 

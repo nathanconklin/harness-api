@@ -15,7 +15,7 @@ from ..config import CODEX
 from ..platforms.relay import credential_profile, provider_relay
 from ..storage import InstanceLock, atomic
 from .evidence import answer_targets, public_url
-from .native import identity, qualification_key, report_path
+from .native import identity, qualification_key, report_path, supports_search
 
 
 def release_prompt(mode, version):
@@ -100,7 +100,7 @@ def check_evidence(events):
                 "peps.python.org",
             ):
                 matches.append(result)
-    # Codex 0.179.0 has no separate, unambiguous page-read success signal.
+    # An observed action or results array does not establish a successful page read.
     return dict(
         structured_results=bool(matches),
         search_retrieval_confirmation=bool(matches),
@@ -144,6 +144,8 @@ async def exercise(registry, root, effective, mode, kind, prompt):
             require(driver.search_mode == mode, 503, "search_attestation_failed")
             events = []
             async for event in driver.turn(conversation, run):
+                if event["type"] in ("activity", "summary_done"):
+                    continue
                 require(
                     event["type"] in ("search_turn", "search", "text", "activity", "tool", "task"),
                     503,
@@ -181,17 +183,21 @@ async def qualify(cfg, args):
     require(registry.available(CODEX), 503, "adapter_unavailable", "Qualify the base Codex route first.")
     report = registry.reports[CODEX]
     require(
-        report["transport"] == "codex-app-server" and report["version"] == "0.179.0",
+        supports_search(report),
         501,
         "search_mode_unsupported",
-        "This qualification requires Codex App Server 0.179.0.",
+        "Search qualification requires a stable Codex App Server release from 0.179.0 onward.",
     )
     harness = cfg.harnesses["codex"]
     model = args.model or harness.default_model
     require(model in harness.models, 400, "invalid_model")
     effort = args.effort or harness.models[model].default_effort or harness.default_reasoning_effort
     require(effort in harness.models[model].efforts, 400, "invalid_effort")
+    from ..routing import default_summary, summary_levels
+
     effective = dict(underlying_model=model, reasoning_effort=effort)
+    if level := default_summary(cfg, summary_levels(cfg, report, model, effort)):
+        effective["reasoning_summary"] = level
     version = args.expected_version
     require(re.fullmatch(r"3\.\d{1,2}\.\d{1,3}", version), 400, "invalid_control")
     date = datetime.date.fromisoformat(args.expected_date).isoformat()

@@ -12,6 +12,7 @@ import pytest
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="WSL shell launcher")
 ENTRY = Path(__file__).resolve().parents[1] / "start.sh"
 CONTROLLER = ENTRY.parent / "scripts/codex-cli-linux.py"
+RELAY = ENTRY.parent / "scripts/provider-proxy.py"
 TEMPLATE = ENTRY.parent / "config/harness.example.yaml"
 
 
@@ -62,7 +63,7 @@ exit 17""",
     return invoke
 
 
-@pytest.mark.parametrize("mode", ["wsl", "powershell", "custom"])
+@pytest.mark.parametrize("mode", ["wsl", "powershell", "custom", "upgrade", "rollback"])
 @pytest.mark.skipif(not Path("/usr/bin/bwrap").exists(), reason="WSL bubblewrap prerequisite")
 def test_foreground_terminal_launch(launch, tmp_path, mode):
     base = tmp_path / ".local/share/harness-api"
@@ -71,6 +72,9 @@ def test_foreground_terminal_launch(launch, tmp_path, mode):
     if mode != "wsl":
         base = tmp_path / "private installation"
         args = ["--qualify", "--root", str(base)]
+    if mode in {"upgrade", "rollback"}:
+        args[0] = f"--{mode}-codex"
+        executable(tmp_path / "bin/codex", "exit 94")
     if mode == "powershell":
         notice = str(tmp_path)
         executable(
@@ -83,6 +87,7 @@ def test_foreground_terminal_launch(launch, tmp_path, mode):
     installed = base / "runtime/share/harness-api/codex-cli-linux.py"
     installed.parent.mkdir(parents=True)
     shutil.copyfile(CONTROLLER, installed)
+    shutil.copyfile(RELAY, installed.parent / RELAY.name)
     shutil.copyfile(TEMPLATE, installed.parent / TEMPLATE.name)
     (base / "harness.yaml").touch()
     executable(runtime / "python", '[[ "$1" == "-I" && "$2" == "-c" ]]')
@@ -97,7 +102,11 @@ def test_foreground_terminal_launch(launch, tmp_path, mode):
     ]
     assert {"--user", "--wait", "--collect", "--pty", "--property=NoNewPrivileges=yes"} <= set(forwarded)
     assert f"--setenv=HARNESS_START_NOTICE={notice}" in forwarded
-    assert f"--setenv=HARNESS_QUALIFY={int(mode != 'wsl')}" in forwarded
+    if mode in {"upgrade", "rollback"}:
+        assert f"--setenv=HARNESS_INSTALLED_CODEX={tmp_path / 'bin/codex'}" in forwarded
+        assert f"--setenv=HARNESS_QUALIFY={mode}" in forwarded
+    else:
+        assert f"--setenv=HARNESS_QUALIFY={int(mode != 'wsl')}" in forwarded
     assert any(item.startswith("--setenv=HARNESS_LAUNCHER_PID=") for item in forwarded)
 
 
@@ -107,6 +116,8 @@ def test_reject_invalid_launch_before_install(launch, tmp_path):
         (["--root", "/mnt/c/state"], "private Linux"),
         (["--root", "relative"], "absolute"),
         (["--unknown"], "Unknown launch argument"),
+        (["--upgrade-codex", "--rollback-codex"], "Choose one"),
+        (["--qualify", "--upgrade-codex"], "Choose one"),
     ]:
         result, forwarded = launch(*args)
         assert not forwarded and result.returncode == 2 and message in result.stderr
@@ -116,7 +127,7 @@ def test_reject_invalid_launch_before_install(launch, tmp_path):
 
 
 @pytest.mark.skipif(not Path("/usr/bin/bwrap").exists(), reason="WSL bubblewrap prerequisite")
-@pytest.mark.parametrize("upgrade", [None, CONTROLLER, TEMPLATE])
+@pytest.mark.parametrize("upgrade", [None, CONTROLLER, TEMPLATE, RELAY])
 def test_simultaneous_launch_installs_once(launch, tmp_path, upgrade):
     # Keep the real bootstrap and installation lock. Substitute the venv and pip
     # so that no provider, network or systemd user manager is needed.
@@ -128,7 +139,7 @@ def test_simultaneous_launch_installs_once(launch, tmp_path, upgrade):
         (base / "private").mkdir(mode=0o700)
         (base / "harness.yaml").write_text("existing settings")
         installed.parent.mkdir(parents=True)
-        for source in (CONTROLLER, TEMPLATE):
+        for source in (CONTROLLER, TEMPLATE, RELAY):
             shutil.copyfile(source, installed.parent / source.name)
         (installed.parent / upgrade.name).write_text("outdated package file")
         (base / "runtime/bin").mkdir()
@@ -154,7 +165,7 @@ def test_simultaneous_launch_installs_once(launch, tmp_path, upgrade):
         if [[ "$1" == "-" ]]; then touch "$3/harness.yaml"; fi
         if [[ "$1" == "-m" && "$2" == "pip" ]]; then
             mkdir -p "$HARNESS_HOME/runtime/share/harness-api"
-            cp "$5/scripts/codex-cli-linux.py" "$5/config/harness.example.yaml" "$HARNESS_HOME/runtime/share/harness-api/"
+            cp "$5/scripts/codex-cli-linux.py" "$5/scripts/provider-proxy.py" "$5/config/harness.example.yaml" "$HARNESS_HOME/runtime/share/harness-api/"
         fi
         """,
     )

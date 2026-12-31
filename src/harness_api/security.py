@@ -175,6 +175,8 @@ class Auth:
                     allowed_routes={CODEX, IMAGE},
                     max_goal_seconds=0,
                 )
+                if self.db.settings.codex_reasoning.application_summary_override:
+                    policy.scopes.add("settings:override_summary")
                 search = self.db.settings.web_search
                 if search.mode != "disabled":
                     policy.scopes.add("search:" + search.mode)

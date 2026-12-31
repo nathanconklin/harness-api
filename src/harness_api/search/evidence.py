@@ -616,6 +616,8 @@ class Evidence:
             self.r["web_search"].update(status=phase)
             self.db.put_run(self.r)
 
+        return True
+
     def settle(self, interrupted=False):
         tid = self.r.get("search_turn")
         if not tid:

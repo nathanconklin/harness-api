@@ -10,6 +10,8 @@ Open an interactive terminal in the repository root. Both commands launch the sa
 | Choose a distribution | `.\start.ps1 -Distribution Ubuntu` | Open that distribution and run `./start.sh` |
 | Choose a private installation | `.\start.ps1 -WslRuntimeRoot /home/alex/harness` | `./start.sh --root /home/alex/harness` |
 | Qualify images only and exit with the app stopped | `.\start.ps1 -QualifyImage` | `./start.sh --qualify-image` |
+| Upgrade Codex with the app stopped | `.\start.ps1 -UpgradeCodex` | `./start.sh --upgrade-codex` |
+| Roll back Codex with the app stopped | `.\start.ps1 -RollbackCodex` | `./start.sh --rollback-codex` |
 | Repeat guided checks with the app stopped | `.\start.ps1 -Qualify` | `./start.sh --qualify` |
 
 PowerShell uses Ubuntu by default and supports `-NewWindow` to open a separate dashboard window. WSL uses the current distribution directly. The default installation is `~/.local/share/harness-api` in the Linux user's home. In WSL, `--root` overrides `HARNESS_HOME`. Choose the same distribution, user and absolute Linux path in both shells to share setup, credentials and a running session.
@@ -42,13 +44,35 @@ A startup test runs a single isolated text turn without project tools, using the
 | `codex_interrupted` | Codex ended the active turn without a confirmed answer. Check the last successful step and any provider or tool warning in the [private failure summary](#private-codex-failure-summary). |
 | `session_mismatch` on a second `SessionStart` with `source=startup` after `UserPromptSubmit` | Run `./start.sh` or `.\start.ps1` from the updated checkout. The launcher refreshes the controller. Review its new hash during setup. The controller now blocks a secondary startup while the original turn continues. |
 | Other `session_mismatch`, `turn_mismatch`, `codex_duplicate_session` or `codex_duplicate_submit` | Check the rejected hook and reason in the summary. Compare the reviewed controller and Codex versions with the installed versions. The launcher stops on unexpected identities or a second submission. |
-| `codex_login`, `codex_connection` or `relay_timeout` | Check the dedicated WSL sign-in and private provider relay. Verify the provider is reachable from WSL. |
+| `codex_login`, `codex_connection` or `relay_timeout` | Check the [dedicated WSL sign-in](#refresh-the-dedicated-login) and private provider relay. Verify the provider is reachable from WSL. |
 | `codex_reply_timeout` | Codex confirmed submission but the expected answer did not arrive in time. Check provider availability, account capacity and model selection. |
 | Port or supervisor in use | Check the WSL distribution, Linux user and installation path. Stop a conflicting server normally. Do not remove the lock file. |
 | Login, isolation, qualification or relay failure | Check the dedicated profile, pins and report with `harness-admin doctor`. Confirm the user manager and provider connection work. A private relay already running for that profile is reused. |
 | Missing, late or wrong reply | Check the account, model, network and quota. Retry with `.\start.ps1` or `./start.sh` after fixing the cause. There is no automatic retry or fixture fallback. |
 | Local TLS or key failure | Verify the certificate covers localhost and the CA bundle is correct. Replace expired or revoked device credentials using the CLI. Move a stale dashboard key out of the private directory to prompt again. Restore a lost verifier from backup. |
 | App updated in the checkout | Stop the session and run the usual start command. Changes to the controller, CLI adapter, tool definitions, probe or setup template trigger a package refresh. A new managed controller hash requires review and requalification. Other package changes can be installed with [bootstrap](#host-layout). |
+
+### Upgrade or roll back Codex
+
+A normal launch uses the exact approved WSL executable. If the installed standalone Codex package differs, the owner terminal shows the pinned and installed versions. For a binary without package metadata, the notice identifies a different executable. Detection reads local metadata without executing the candidate or contacting a provider.
+
+1. Stop the owner terminal with **Q**, back up the private installation and keep the previous Codex release and its helper installed. Run `./start.sh --upgrade-codex` in WSL or `.\start.ps1 -UpgradeCodex` in PowerShell. Both use the native WSL installation. If the old binary or controller can no longer be verified, restore the exact files or use [guided qualification](isolation.md#guided-live-checks).
+2. Check the resolved executable, controller and optional search helper against trusted sources before typing `yes`. The launcher keeps the same dedicated login, models, efforts, tool permissions and search policy.
+3. For previously qualified live search, independently verify the latest stable Python release and date at [python.org](https://www.python.org/downloads/). For cached search, choose a known release and its official date. Enter these values at the prompts. Type `test` to authorize live checks. This uses provider capacity for text, interactions, image input and, when previously qualified, one image generation and each search variant. Each group of all three search run modes shares one disabled control.
+4. Review the results. Missing capabilities, including search evidence such as result titles and snippets, stop the upgrade. Type `approve` to continue with the ordinary live startup prompt, authenticated HTTPS discovery and terminal dashboard. Until the first render, the old selection remains on disk. A successful switch leaves the app running. Press **Q** to stop it.
+5. To return to the previous release, stop the app and run `./start.sh --rollback-codex` or `.\start.ps1 -RollbackCodex`. The launcher checks the prior executable, controller, reports and applicable helper and relay hashes, then runs the normal startup check. Restore missing or changed files before retrying. Rollback changes only the Codex selection and evidence. It keeps later changes to permissions, retention, keys and conversations.
+
+On `capability_regression`, check the named feature or search variant, correct the failure and rerun the upgrade. On `qualification_changed`, inspect the executable, helper and private files for changes during testing. New evidence lives in a separate private release directory. Keep its reports, the prior reports and the reviewed release files for rollback. When a release changes, an existing conversation reconstructs from saved context on a new worker.
+
+### Refresh the dedicated login
+
+An unauthorized `account/read` can block either release before the first model prompt. The worker mounts its login read-only. With the API stopped, use the [official Codex login flow](https://developers.openai.com/codex/auth/) from a private WSL terminal. For the default installation run
+
+```bash
+CODEX_HOME="$HOME/.local/share/harness-api/private/codex" "$HOME/.local/bin/codex" -c 'cli_auth_credentials_store="file"' login
+```
+
+For a custom installation substitute the configured `credential_ref` and reviewed executable. Complete sign-in with the authorized ChatGPT account. Keep the directory at 0700 and the login file at 0600. Never paste tokens, login links or login files into chat. Retry the original launch or upgrade command.
 
 ### Qualify image generation
 
@@ -140,6 +164,16 @@ Stop existing sessions and back up the private installation before upgrading. Th
 For [steering](steering.md), select `codex-app-server` or use the guided default. Run `./start.sh --qualify` in WSL 2 or `.\start.ps1 -Qualify` in Windows PowerShell. Review the binary and launcher pins and live capacity usage before authorizing tests. The selected model and effort combinations must each demonstrate a matching native turn, delivery and a changed response. Review the evidence before saving. An old qualification cannot enable this transport. A failed check leaves it unavailable.
 
 Existing custom device policies must explicitly include `runs:steer` alongside execution and conversation scopes. The new personal policy template includes it. The shared application key can steer only its own runs. Use [the live client check](verification.md) to test a deployed route.
+
+## Enable Codex public summaries
+
+1. Stop the owning session and back up the private configuration, reviewed pins and reports. Review [codex_reasoning in the example](../config/harness.example.yaml) and the [privacy boundary](isolation.md#public-codex-activity). The setting applies only to the Codex App Server text route. Keep the current model and effort.
+2. Run `./start.sh --qualify` in WSL 2 or `.\start.ps1 -Qualify` in PowerShell. Review the changed controller digest, executable and dedicated login. Full qualification uses live capacity. With summaries enabled it adds one isolated, search-disabled arithmetic turn for each of four levels per model and effort. Two efforts add eight requests. Existing image, interaction, steering and isolation checks remain separate. Retain the image generator selection to qualify images again.
+3. Review `results.reasoning[model][effort][level]` before approval. `accepted` requires a successful turn with the exact checked answer. Review observed native output, incremental delivery, section boundaries, commentary, update count, UTF-8 bytes, first summary latency and truncation. A failed optional check leaves that level unqualified. No passing `none` control, a missing report, or `enabled: false` keeps the legacy path. The default is `detailed`, falling back to qualified `auto`, `concise`, then `none`. Explicit requests never fall back. Treat the observations as specific to the reviewed binary, model, effort and account. Repeat after changing accounts.
+4. Repeat [native web search qualification](#qualify-native-web-search) for the previously approved modes and efforts after a controller change. Verify discovery and run the [comparison procedure](verification.md#public-summary-comparison) before wider use. Startup still uses its single readiness request.
+5. To disable overrides, set `codex_reasoning.allow_summary_override: false`. Device policies require `settings:override_summary` for explicit overrides. The private application key receives it only with `application_summary_override: true`. Guided qualification proposes this for an installation without the block. Existing explicit policies are respected. Anyone authorized for the model can use its configured default. Disable commentary independently with `public_commentary: false`.
+
+**Rollback**. Drain or cancel outstanding turns, stop the service, set `codex_reasoning.enabled: false` in the private configuration and restart. This restores the legacy text behavior and rejects explicit summary overrides. Existing retained records survive. To restore an older deployment, restore the matching package, controller, executable, configuration and qualification reports together. Never transfer proof between different pins. Check discovery, a text request, existing images and authorized search after rollback.
 
 ## Application key
 
@@ -248,7 +282,7 @@ Use an integer reservation from zero through `sessions - 1`. Zero disables the r
 
 Installations without a search policy and the unapproved template keep search disabled. No new search test runs at startup. Updating the pinned controller requires ordinary guided isolation and Codex qualification followed by separate search qualification. Back up the stopped installation before upgrading. SQLite schema 6 adds expiring result records to the query and URL details in schema 5. The upgrade preserves existing event IDs and history. Older binaries require a compatible pre-upgrade backup.
 
-1. Review the [disclosure and isolation rules](isolation.md) before enabling research. Search can disclose query text, including material derived from documents, and consume provider quota. Use the existing WSL 2 Codex App Server 0.179.0 route. The interactive terminal, images and legacy driver remain disabled.
+1. Review the [disclosure and isolation rules](isolation.md) before enabling research. Search can disclose query text, including material derived from documents, and consume provider quota. Stable WSL 2 Codex App Server releases from 0.179.0 onward can attempt qualification. Each release needs its own successful checks. The interactive terminal, images and legacy driver remain disabled.
 2. Complete ordinary launcher qualification and stop the first dashboard with Q. Confirm that the app is stopped.
 3. In the installation's private `harness.yaml`, replace the entire `web_search` mapping with the desired configuration. Omitting the section on upgrade preserves the disabled policy. Version 1 defaults to native live automatic search when authorized. WSL search also requires the reviewed `codex-code-mode-host` shipped alongside the qualified native Codex executable. Verify its origin and permissions, then run `sha256sum /path/to/reviewed/bin/codex-code-mode-host`. Replace the placeholder below with the 64 lowercase hexadecimal digits. A missing pin or changed helper prevents search qualification.
 
@@ -293,7 +327,7 @@ web_search:
   --expected-version 3.13.0 --expected-date 2024-10-07
 ```
 
-Use `--model` and `--effort` for overrides, including the chatbot's configured effort. Repeat with `--run-mode plan` or `--run-mode goal` as needed. Goal qualification checks scope assessment and independent workspace verification. Each test checks a constrained worker receipt, structured action lifecycle and an independently supplied release date and primary link. It cannot prove that every later answer used the provider's index. It saves sanitized evidence next to the private base qualification file in `web-search-v1.json`. Repeating a test invalidates the prior entry before attempting the new test. Keep this file private. Changed binary, controller, environment or relay identities invalidate the corresponding capability.
+Use `--model` and `--effort` for overrides, including the chatbot's configured effort. Repeat with `--run-mode plan` or `--run-mode goal` as needed. Goal qualification checks scope assessment and independent workspace verification. Each test checks a constrained worker receipt, structured action lifecycle and an independently supplied release date and primary link. It cannot prove that every later answer used the provider's index. It saves sanitized evidence next to the active private base qualification file in `web-search-v1.json`. Repeating a test invalidates the prior entry before attempting the new test. Keep this file private. Changed binary, controller, environment or relay identities invalidate the corresponding capability.
 
 The probe asks for a separate page action and measures result arrays, usable entries and public control matches. It qualifies structured results and search retrieval only for matched search actions with usable Python.org entries. Titles and excerpts each require observations. Missing optional fields leave otherwise qualified search available. The pinned adapter cannot verify individual page reads or extraction. Inspect `evidence` per run mode in the report and in `harness-admin doctor`. Reports contain counts and flags only for these observations.
 
@@ -332,3 +366,9 @@ web_search:
 ```
 
 Confirm that explicit live requests return 403 and that ordinary inference reports disabled mode. Never add provider hosts or relax project network isolation to resolve qualification failures. Worker changes can increase first-output latency. Check the session events, search status, source availability, bytes and latency separately. The offline overhead comparison runs with `python -m pytest -s tests/test_search_performance.py`.
+
+## Long text streams
+
+Set `limits.text_idle` in the installation YAML to the desired seconds of inactivity (1–7,200, default 300). Existing configurations pick up the default on restart. Active normal text streams have no total execution deadline. The normal execution budget still applies outside streaming, and queue waits remain bounded. The CONNECT relay renews its two-hour transport idle timeout on traffic in either direction. Transport activity alone cannot extend model execution. See [text inactivity and reconnection](api.md#text-inactivity-and-reconnection).
+
+Allow queued, running and waiting work to finish before stopping the owner dashboard. Restart using the normal launcher so the controller, relay and Python package are updated together. The launcher's live startup check remains bounded.

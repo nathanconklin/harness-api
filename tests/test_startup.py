@@ -357,6 +357,21 @@ def test_terminal_owns_server_and_immediate_restart(session, key):
     assert len(session.channels) == 2
 
 
+def test_activate_only_after_authenticated_discovery(session):
+    def activate():
+        assert session.requests[:4] == [
+            "/v1/models",
+            "/v1/harness/capabilities",
+            "/v1/harness/dashboard",
+            "/dashboard",
+        ]
+        assert session.app.state.startup_token
+        session.events.append("activate")
+
+    asyncio.run(startup.lifetime(session.cfg, session.key_path, pending=SimpleNamespace(activate=activate)))
+    assert session.events == ["relay", "listening", "activate", "ready", "closed", "reaped"]
+
+
 def test_launcher_imports_existing_client_key_once(session, monkeypatch):
     session.check_reveal = True
     token = generate_key()
@@ -430,7 +445,7 @@ def test_launch_elects_one_owner_before_setup(tmp_path, monkeypatch):
     fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for mode in ("1", "image"):
+        for mode in ("1", "image", "upgrade", "rollback"):
             monkeypatch.setenv("HARNESS_QUALIFY", mode)
             with pytest.raises(Fault, match="before requalifying"):
                 startup.launch(path)
@@ -1067,6 +1082,8 @@ def test_guided_evidence_needs_review(live, tmp_path, monkeypatch, selection):
 
     probes = AsyncMock(side_effect=probe)
     monkeypatch.setattr(qualification, "probe", probes)
+    summaries = AsyncMock(return_value={"accepted": True})
+    monkeypatch.setattr(qualification, "reasoning_probe", summaries)
     monkeypatch.setattr(qualification, "interaction_test", AsyncMock())
     monkeypatch.setattr(qualification, "vision_test", AsyncMock(side_effect=TimeoutError()))
     if selection == "hook_failure":
@@ -1096,6 +1113,8 @@ def test_guided_evidence_needs_review(live, tmp_path, monkeypatch, selection):
         text_probes = [call.args[1] for call in probes.await_args_list if not call.args[1].image]
         assert len(text_probes) == sum(len(efforts) for efforts in report["models"].values())
         assert all(probe.optional_resume for probe in text_probes)
+        assert summaries.await_count == len(text_probes) * 4
+        assert report["reasoning"][model][expected]["detailed"]["accepted"]
         assert report["evidence"]["resume"] == "passed" and "resume" in report["features"]
         assert registry.available(CODEX)
         assert registry.available(IMAGE) == bool(image and selection != "image_failed")

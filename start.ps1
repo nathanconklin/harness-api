@@ -5,10 +5,12 @@ param(
     [switch]$NewWindow,
     [switch]$Qualify,
     [switch]$QualifyImage,
+    [switch]$UpgradeCodex,
+    [switch]$RollbackCodex,
     [Parameter(DontShow)][guid]$LaunchId = [guid]::Empty
 )
 $ErrorActionPreference = 'Stop'
-if ($Qualify -and $QualifyImage) { throw 'Choose one qualification mode.' }
+if (([int]$Qualify.IsPresent + [int]$QualifyImage.IsPresent + [int]$UpgradeCodex.IsPresent + [int]$RollbackCodex.IsPresent) -gt 1) { throw 'Choose one qualification mode.' }
 if ($NewWindow) {
     # Give Codex callers a visible terminal. Only progress words cross this boundary.
     if ($Distribution.Contains('"') -or ($WslRuntimeRoot -and $WslRuntimeRoot.Contains('"'))) {
@@ -19,6 +21,8 @@ if ($NewWindow) {
     $arguments = "-NoProfile -File `"$PSCommandPath`" -LaunchId $id -Distribution `"$Distribution`""
     if ($Qualify) { $arguments += " -Qualify" }
     if ($QualifyImage) { $arguments += " -QualifyImage" }
+    if ($UpgradeCodex) { $arguments += " -UpgradeCodex" }
+    if ($RollbackCodex) { $arguments += " -RollbackCodex" }
     if ($WslRuntimeRoot) { $arguments += " -WslRuntimeRoot `"$WslRuntimeRoot`"" }
     try {
         [void][IO.Directory]::CreateDirectory($notice)
@@ -59,6 +63,8 @@ try {
     $launch = @('--distribution', $Distribution, '--cd', $PSScriptRoot, '--exec', '/bin/bash', './start.sh')
     if ($Qualify) { $launch += "--qualify" }
     if ($QualifyImage) { $launch += "--qualify-image" }
+    if ($UpgradeCodex) { $launch += "--upgrade-codex" }
+    if ($RollbackCodex) { $launch += "--rollback-codex" }
     if ($WslRuntimeRoot) { $launch += @('--root', $WslRuntimeRoot) }
     if ($LaunchId -ne [guid]::Empty) {
         $notice = Join-Path ([IO.Path]::GetTempPath()) "harness-$LaunchId.status"

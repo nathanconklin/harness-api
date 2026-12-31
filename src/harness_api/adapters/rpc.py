@@ -1,6 +1,7 @@
 """One reader for correlated RPC replies and asynchronous controller events."""
 
 import asyncio
+import re
 
 from ..common import Fault, require
 
@@ -29,6 +30,17 @@ class Rpc:
             await self.send(dict(id=key, method=method, params=params))
             packet = await reply
             if "error" in packet:
+                if method == "account/read":
+                    error = packet["error"]
+                    message = error.get("message") if isinstance(error, dict) else None
+                    if isinstance(message, str) and re.search(r"\b(?:401|unauthorized)\b", message, re.I):
+                        raise Fault(
+                            503,
+                            "codex_login",
+                            "Codex rejected the dedicated WSL login. Sign in again with the dedicated "
+                            "CODEX_HOME. See docs/operations.md#refresh-the-dedicated-login.",
+                        )
+                    raise Fault(502, "provider_rejected", "Codex could not verify the dedicated account.")
                 if method == "thread/resume" and packet["error"] == {
                     "code": -32600,
                     "message": "no rollout found for thread id " + params["threadId"],
@@ -41,7 +53,12 @@ class Rpc:
 
     async def read(self):
         try:
+            received = 0
             while True:
+                received += 1
+                if received % 32 == 0:
+                    # A busy buffered pipe must also let the exchange drain and timers run.
+                    await asyncio.sleep(0)
                 event = await self.channel.receive()
                 if event.get("event") == "rpc":
                     packet = event["packet"]

@@ -5,10 +5,11 @@ from dataclasses import asdict
 
 from ..common import Fault, digest, encode, parse, require, uid
 from ..config import CODEX, IMAGE
-from ..search.evidence import Evidence, safe_answer, safe_metadata
+from ..search.evidence import Evidence, safe_answer
 from ..search.models import EffectiveSearchPolicy
 from ..search.policy import resolve_search, revalidate
 from ..security import check_content
+from .activity import Activity
 from .contracts import limit_text, tokenizer, validate_result
 from .files import Files, validate_image
 from .planning import approve_plan, make_plan, plan_digest, policy_digest
@@ -16,6 +17,7 @@ from .references import describe
 from .revisions import Revisions
 from .sessions import Sessions
 from .steering import Steering
+from .text_stream import TextStream
 from .vision import prepare_images
 from .workspace import inspect_recovery, reconcile
 
@@ -152,6 +154,7 @@ class Runs:
         self.tasks = {}
         self.key_slots = {}
         self.controls = {}
+        self.streams: dict[str, TextStream] = {}
         self.slots = asyncio.Semaphore(self.cfg.limits.concurrent)
         self.shutting_down = False
 
@@ -185,10 +188,12 @@ class Runs:
                     c["recovery"] = "blocked"
                 self.db.save(c, False)
 
-    def transition(self, r, status):
+    def transition(self, r, status, *, reason=None):
         r["status"] = status
         self.db.put_run(r)
-        self.db.event(r["conversation_id"], r["id"], "run." + status)
+        self.db.event(
+            r["conversation_id"], r["id"], "run." + status, {"reason": reason} if reason else None
+        )
 
     def kick(self, cid):
         if self.shutting_down or cid in self.tasks:
@@ -227,6 +232,7 @@ class Runs:
         prepared=None,
         search=None,
         session_mode=None,
+        interaction_mode=None,
     ):
         who.need("runs:execute", "conversations:write")
         bound = self.db.conversation_for(who, cid) if cid else None
@@ -245,6 +251,19 @@ class Runs:
             mode = match[1]
             prompt = prompt[match.end() :]
         mode = "image" if endpoint == "images" else mode or "normal"
+        if interaction_mode:
+            require(
+                interaction_mode == "stateless"
+                and endpoint == "chat"
+                and mode == "normal"
+                and settings["model"] == CODEX
+                and not cid
+                and not session_mode,
+                400,
+                "invalid_interaction_mode",
+                "Use stateless for a fresh normal Codex Chat request.",
+                "X-Harness-Interaction-Mode",
+            )
         if session_mode:
             require(
                 session_mode == "visual-once"
@@ -460,6 +479,8 @@ class Runs:
             )
             if session_mode:
                 r["session_mode"] = session_mode
+            if interaction_mode:
+                r["interaction_mode"] = interaction_mode
             if policy:
                 r["search_policy"] = asdict(policy)
                 r["web_search"] = dict(
@@ -493,6 +514,7 @@ class Runs:
         return ticket
 
     def enqueue(self, c, r):
+        r.pop("text_idle_seconds", None)  # Each new HTTP exchange opts in independently.
         self.sessions.before_admission(c["id"])
         self.sessions.renew(c)
         self.db.save(c)
@@ -600,7 +622,11 @@ class Runs:
                 budget = getattr(self.cfg.limits, r["mode"])
                 if r["mode"] == "goal":
                     budget = min(budget, who.policy.max_goal_seconds)
-                require(budget > r["elapsed"], 409, "budget_exhausted", "Execution budget exhausted.")
+                idle = r.get("text_idle_seconds")
+                progress = self.streams.setdefault(r["output_id"], TextStream()) if idle else None
+                require(
+                    idle or budget > r["elapsed"], 409, "budget_exhausted", "Execution budget exhausted."
+                )
                 with self.db.tx():
                     if not r.get("admitted"):
                         if r["mode"] != "image":
@@ -620,16 +646,21 @@ class Runs:
                     if evidence:
                         evidence.begin(lease.generation, bool(getattr(lease.driver, "pending", None)))
                     self.transition(r, "running")
-                async with asyncio.timeout(budget - r["elapsed"]):
+                guard = progress.monitor(idle) if progress else asyncio.timeout(budget - r["elapsed"])
+                async with guard:
                     c = dict(c, interventions=self.db.delivered(cid))
                     self.steering.bind(r, lease)
                     previous_elapsed = r["elapsed"]
                     try:
-                        await self.consume(c, r, lease, started, evidence)
+                        if progress and hasattr(lease.driver, "on_generation"):
+                            lease.driver.on_generation = progress.advance
+                        await self.consume(c, r, lease, started, evidence, progress)
                     except BaseException:
                         r["elapsed"] = previous_elapsed + self.db.clock.mono() - started
                         raise
                     finally:
+                        if progress and hasattr(lease.driver, "on_generation"):
+                            lease.driver.on_generation = None
                         self.steering.close(rid, "turn_ended")
                 # Give the next queued request the released slot before it
                 # considers reclaiming an unrelated idle worker.
@@ -658,6 +689,7 @@ class Runs:
                 "interrupted",
             )
         finally:
+            self.streams.pop(r["output_id"], None)
             await self.sessions.finish_visual(cid, rid)
             if lease and self.sessions.live.get(cid) is lease and not lease.cleanup_failed:
                 self.sessions.mark_idle(lease)
@@ -689,17 +721,11 @@ class Runs:
                 r["error"]["capacity"] = error.capacity
             self.transition(r, status)
 
-    async def consume(self, c, r, lease, started, evidence):
+    async def consume(self, c, r, lease, started, evidence, progress=None):
         cid = c["id"]
         rid = r["id"]
         text = ""
-        activity = []
-
-        def publish(message):
-            check_content(message)
-            part = ("\n" if activity else "") + message
-            activity.append(part)
-            self.db.event(cid, rid, "activity.delta", {"output_id": r["output_id"], "text": part})
+        activity = Activity(self.cfg, self.db, r, evidence)
 
         image = None
         pending = None
@@ -715,21 +741,28 @@ class Runs:
                 if kind == "search_turn":
                     evidence.bind(event["native"])
                 elif kind == "search":
-                    evidence.observe(event)
+                    if evidence.observe(event) and progress:
+                        progress.advance()
+                    activity.search()
                 elif len(evidence.citations) < 100:
                     evidence.citations.append(event)
                 continue
             if kind == "text" and r["mode"] != "image":
+                if progress and event["text"].strip():
+                    progress.advance()
                 text += event["text"]
                 require(len(text) <= 4_000_000, 502, "oversize", "Adapter output too long.")
             elif kind == "activity" and r["mode"] != "image":
-                require(
-                    len(activity) < 500 and len(event["text"]) <= 2048,
-                    502,
-                    "activity_limit",
-                    "Too many activity updates.",
-                )
-                publish(safe_metadata(event["text"]) if evidence else event["text"])
+                if activity.observe(event) and progress:
+                    progress.advance()
+            elif kind == "summary_done" and activity.standard:
+                if event["item_id"] in activity.items:
+                    self.db.event(
+                        cid,
+                        rid,
+                        "activity.summary_done",
+                        dict(output_id=r["output_id"], item_id=event["item_id"]),
+                    )
             elif kind == "image":
                 require(r["mode"] == "image", 502, "unexpected_image", "Unexpected image in a text run.")
                 require(image is None, 502, "image_ambiguous", "More than one image returned for this run.")
@@ -772,6 +805,10 @@ class Runs:
                     r["tasks"][index - 1]["status"] = event["status"]
                 check_content(event)
                 if kind == "tool":
+                    if activity.enhanced and event.get("kind") == "verification":
+                        activity.observe(
+                            dict(source="tool", text="Running an approved verification check.")
+                        )
                     r["tool_calls"] = r.get("tool_calls", 0) + 1
                     require(
                         r["tool_calls"] <= self.cfg.limits.max_tool_calls,
@@ -788,6 +825,8 @@ class Runs:
                     )
                     r["steps"].append(event)
                     verified = event.get("status") == "verified"
+                if progress and kind == "tool":
+                    progress.advance()
                 self.db.event(cid, rid, kind + ".updated", event)
                 self.db.put_run(r)
         self.steering.close(rid, "turn_ended")
@@ -855,6 +894,8 @@ class Runs:
                 elif kind == "question":
                     text += "\n" + "\n".join(q["text"] for q in pending["questions"])
                 else:
+                    if r.get("interaction_mode") == "stateless":
+                        r["tool_result_due"] = self.db.clock.now() + self.cfg.session_idle_timeout_seconds
                     require(
                         any(x["function"]["name"] == pending["name"] for x in r["tools"]),
                         502,
@@ -939,8 +980,9 @@ class Runs:
                 plan["digest"] = plan_digest(plan)
                 self.db.event(cid, rid, "plan.created", plan)
             if text:
-                if not evidence:
-                    publish(text)
+                check_content(text)
+                if not evidence and not activity.enhanced:
+                    activity.publish(("\n" if activity.parts else "") + text)
                 self.db.event(cid, rid, "text.delta", {"text": text, "output_id": r["output_id"]})
                 append(c, "assistant", text)
             if r.get("artifacts"):
@@ -960,8 +1002,8 @@ class Runs:
                     r,
                     text,
                     tool,
-                    "".join(activity),
-                    [call for call in evidence.calls.values() if call] if evidence else [],
+                    "".join(activity.parts),
+                    activity.output_items(),
                     annotations,
                 )
                 if r["mode"] != "image"
@@ -970,6 +1012,68 @@ class Runs:
             self.db.sql("INSERT INTO outputs VALUES(?,?,?,?)", r["output_id"], cid, rid, encode(result))
             self.db.event(cid, rid, "exchange.completed", {"output_id": r["output_id"]})
         self.db.checkpoint(cid)
+
+    def check_tool_deadline(self, run):
+        if "tool_result_due" in run:
+            require(
+                self.db.clock.now() < run["tool_result_due"],
+                409,
+                "tool_result_expired",
+                "The tool result deadline has passed. Start a new request.",
+            )
+
+    def cancel_interaction(self, r, interaction):
+        if evidence := self.evidence(r):
+            evidence.settle(interrupted=True)
+        interaction["status"] = "cancelled"
+        self.db.put_interaction(interaction)
+        if lease := self.sessions.live.get(r["conversation_id"]):
+            lease.driver.healthy = False
+
+    async def expire_tool_waits(self):
+        # The call outlives its worker. Recheck the current call after any
+        # worker shutdown that yielded to a continuation or a manual cancel.
+        due = self.db.sql(
+            """SELECT cid,id FROM runs WHERE status='awaiting_input'
+               AND json_extract(data,'$.tool_result_due')<=?""",
+            self.db.clock.now(),
+        ).fetchall()
+        for cid, rid in due:
+            lock = self.sessions.locks[cid]
+            if lock.locked():
+                continue
+            async with lock:
+                with self.db.tx():
+                    run = next((r for r in self.db.pending(cid) if r["id"] == rid), None)
+                    if (
+                        not run
+                        or run["status"] != "awaiting_input"
+                        or run.get("interaction_mode") != "stateless"
+                        or "tool_result_due" not in run
+                        or run["tool_result_due"] > self.db.clock.now()
+                    ):
+                        continue
+                    c = self.db.conv(cid)
+                    call = self.db.interaction(run["interaction_id"], c["owner"])
+                    if (
+                        call["kind"] != "client_tool"
+                        or call["status"] != "pending"
+                        or call["run_id"] != rid
+                    ):
+                        continue
+                    self.cancel_interaction(run, call)
+                    c.pop("native", None)
+                    self.db.save(c, False)
+                    self.transition(run, "cancelled", reason="tool_result_expired")
+                if lease := self.sessions.live.get(cid):
+                    try:
+                        await self.sessions.stop_locked(cid, "tool_result_expired")
+                    except Exception:
+                        # A failed close stays charged and can be retried with Stop.
+                        # Keep maintenance running for the other conversations.
+                        if not lease.cleanup_failed:
+                            raise
+            self.kick(cid)
 
     def reply(self, who, iid, data, version, key, *, disable_search=False):
         who.need("runs:execute")
@@ -991,6 +1095,7 @@ class Runs:
             self.router.revalidate(who, r)
             revalidate(self.router, who, r)
             self.db.verify_checkpoint(c["id"])
+            self.check_tool_deadline(r)
             require(
                 i["status"] == "pending"
                 and r.get("interaction_id") == iid
@@ -1078,6 +1183,7 @@ class Runs:
             self.db.put_interaction(i)
             self.db.event(c["id"], r["id"], kind + ".resolved", {"interaction_id": iid})
             r.pop("interaction_id")
+            r.pop("tool_result_due", None)
             r["kid"] = who.kid
             if r.get("decision") == "cancel":
                 if lease := self.sessions.live.get(c["id"]):
@@ -1174,15 +1280,11 @@ class Runs:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             else:
-                if r.get("interaction_id"):
-                    if evidence := self.evidence(r):
-                        evidence.settle(interrupted=True)
-                    i = self.db.interaction(r["interaction_id"], who.owner)
-                    i["status"] = "cancelled"
-                    self.db.put_interaction(i)
-                    if cid in self.sessions.live:
-                        self.sessions.live[cid].driver.healthy = False
-                self.transition(r, status)
+                with self.db.tx():
+                    if r.get("interaction_id"):
+                        self.cancel_interaction(r, self.db.interaction(r["interaction_id"], who.owner))
+                        r.pop("tool_result_due", None)
+                    self.transition(r, status)
                 if status == "cancelled":
                     await self.sessions.finish_visual(cid, rid)
         self.kick(cid)

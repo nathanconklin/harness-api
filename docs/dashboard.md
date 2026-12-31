@@ -78,6 +78,16 @@ Inspect an individual session for its pool, shutdown reason and current memory w
 
 **Running** counts managed sessions resident in the supervisor, including startup and shutdown. **Working** indicates an executing run. **Idle** indicates a ready terminal without pending work. **Waiting** covers questions, permissions and client tool calls. **Paused** includes interrupted runs awaiting review. Waiting and paused work can persist after terminal shutdown, so the counts can overlap. Totals cover all pages.
 
+Select a waiting row to see whether its worker is active or stopped and when the wait expires, if a deadline applies. The snapshot exposes `waiting_for` and `wait_expires_at` without prompts, arguments or approval details.
+
+| Wait | What to do |
+| --- | --- |
+| Tool | The calling application owes a tool result. New [stateless Chat](api.md#stateless-chat) calls expire automatically. |
+| Answer | Answer in the original conversation or through the interaction API. |
+| Approval | Review the permission or plan revision in the authorized client. |
+
+If the calling application has moved on and the run is abandoned, select **Cancel** (terminal **C**) to end that run. **Stop** only releases the worker. Older waits without a deadline stay available until resolved or cancelled.
+
 Each row represents the latest session for a conversation. The activity band samples the last 30 minutes from left to right. Recent activity records exact transitions even for work shorter than a sampling interval. Inspect a row for start and stop times, elapsed session time and the last shutdown reason. Active sessions and pending work remain visible. Inactive rows and lifecycle history cover the last 24 hours. The underlying conversation and event retention settings remain independent.
 
 **Standalone** lists other Codex processes with a controlling terminal under the same WSL Linux user. Only operators with `dashboard:host` see this host-wide view. Observation uses process metadata and executable links. It excludes gateway descendants, ignores terminal content and command arguments, and never attaches to a process. Activity is unknown. Stop times reflect the first scan that observed the process missing. A short session may be missed between scans. An unavailable scanner is labeled separately.

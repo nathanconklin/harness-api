@@ -39,6 +39,7 @@ section,.stat,form,dialog{background:var(--surface);border:1px solid var(--borde
 .name{display:flex;align-items:center;gap:9px;font-size:13px}
 .id{color:var(--soft)}.number{font-size:13px}
 .badge{background:color-mix(in srgb,var(--tone) 10%, transparent);padding:4px 9px;border-radius:5px;justify-self:start}
+.badge.waiting{white-space:normal}
 .timeline{display:grid;grid-template-columns:repeat(30,1fr);align-items:center;gap:2px;height:22px}
 .timeline i{background:var(--tone);border-radius:2px;height:80%}
 .timeline .none,.timeline .stopped{height:16%}.timeline .idle,.timeline .external{height:44%}.timeline .working{height:100%}.timeline .paused{height:58%}

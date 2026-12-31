@@ -87,9 +87,66 @@ Run this on an idle conversation. The next independent invocation uses configure
 
 ### Public activity and final answers
 
-Chat streams send confirmed public updates through `choices[0].delta.reasoning_content` as they arrive. On ordinary non-search turns the last update also contains the completed answer. On search-enabled turns public progress excludes the final answer. The answer appears once in `delta.content`, followed by the finish reason and `[DONE]`. Render the two fields separately. Clients interested only in the answer can keep reading `content` as shown above. Non-streaming Chat exposes `message.reasoning_content` and `message.content`.
+Concatenate `choices[0].delta.reasoning_content` exactly as received. Render the final answer separately from `delta.content`. Non-streaming Chat exposes the same strings in `message.reasoning_content` and `message.content`. On [qualified Codex text runs](operations.md#enable-codex-public-summaries) the answer appears only in content. Older non-search streams can still echo it in the last activity update.
 
-Updates include confirmed dispatch, public progress sent through the CLI tool, and broker activity. Raw screen frames, diagnostics and private reasoning are excluded. The CLI may emit no intermediate progress messages. Responses streams use standard final output events. Send `X-Harness-Activity: true` for additional `harness.activity.delta` events. The conversation event log uses `activity.delta` and `text.delta` for replay.
+| Conversation event source | Chat presentation | Origin |
+| --- | --- | --- |
+| `reasoning_summary` | Native text with paragraph breaks between sections | Public Codex summary deltas and missing suffixes from completed summaries |
+| `commentary` | **Commentary** | Completed, visible Codex commentary |
+| `progress` | **Progress** | Public `harness_progress` messages |
+| `tool` | **Tool** | Fixed descriptions of managed operations or client tool requests |
+| `status` | **Status** | Confirmed dispatch |
+| Separate `web_search.*`, `web_page.*`, `source.*` and `citation.*` events | Existing optional Chat evidence frames | Structured observations with independent access controls |
+
+Public summaries may be absent, intermittent, or available only on item completion. A status message or a mention of research in public text cannot prove retrieval. No extra inference generates summaries. The service excludes private reasoning, screen frames, diagnostics and raw tool results from this channel.
+
+The existing chatbot can continue sending only `reasoning_effort: "xhigh"`. An authorized Chat client can add `extra_body={"harness": {"reasoning_summary": "concise"}}`. For Responses use `reasoning={"effort": "xhigh", "summary": "detailed"}`. Choices are `none`, `auto`, `concise` and `detailed` where qualified. `none` suppresses native summaries and leaves public commentary, managed progress and evidence independent. Explicit overrides require `settings:override_summary` and installation policy. Unsupported levels return 400, denied overrides 403, and changing a pinned level during a continuation 409. Omit overrides on continuation to inherit the original settings.
+
+Check `GET /v1/harness/capabilities` for `reasoning_summary` on the Codex text model and `underlying_models[].reasoning_summary[effort]` for each permitted variant. Check `enabled`, `default`, `qualified_levels`, `override_authorized` and per-level `observations`. The latter record what a disposable test actually saw. An accepted setting cannot guarantee future delivery or a particular amount of detail. Run metadata reports the requested and effective level, its source, and bounded `public_activity` counts and flags when present.
+
+Responses keeps its usual output shape unless a summary level other than `none` is requested. With opt-in, native summaries become `reasoning` output items containing `summary_text` parts. Streaming uses `response.output_item.added`, `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta`, `response.reasoning_summary_text.done`, `response.reasoning_summary_part.done` and `response.output_item.done`. Use the supplied output and summary indexes. Search items share this output order. The completed response and `GET /v1/responses/{id}` include the same items. `X-Harness-Activity: true` adds `harness.activity.delta` events for other public updates and includes summaries when standard summary events are off. No commentary is presented as a native summary.
+
+Conversation replay uses `activity.delta` and `text.delta`. Enhanced activity carries `source`, `output_id`, `text`, `prefix_length` and, where applicable, a gateway `item_id` and `summary_index`. Use the event sequence to interleave evidence. The prefix length counts presentation characters already included in the text. Standard Responses replay uses a dense `response_summary_index` and may include `activity.summary_done`. Never copy these events into prompt history.
+
+These synthetic Chat excerpts omit envelope fields. A legacy non-search exchange could end with the answer in both channels.
+
+```text
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"Codex started working."}}]}
+
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"\n42"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"42"}}]}
+```
+
+A qualified exchange can deliver text before the answer.
+
+```text
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"**Status** Codex started working."}}]}
+
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"\n\n**Checking the range**\n\n"}}]}
+
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"Both endpoints qualify."}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"\n\n**Commentary** I verified the count."}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"42"}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+```
+
+Ignore empty deltas with a null finish reason. On a non-live-search Chat stream one such frame after about 125 ms of inactivity releases a pending update in the existing chatbot. Idle SSE comments are keepalives. Normal Chat and Responses streams follow the active worker, including streams without reasoning summaries. Queue admission, non-streaming calls, asynchronous runs, plan, goal and image modes keep their existing limits.
+
+### Text inactivity and reconnection
+
+Each normal streaming exchange uses `limits.text_idle` (default 300 seconds). An optional `X-Harness-Text-Idle-Seconds` header overrides it for the exchange. Use an integer from 1 through 7200. Send the same header, body and idempotency key on a replay. A tool continuation starts its own exchange. The provider can impose separate limits.
+
+New generated text, public summaries, commentary and validated search or tool activity restart the worker timer. The SSE comment `: harness-progress N` signals new work, including buffered generation. Only increasing values count within the current exchange. This transient signal contains no model text. Neither idle comments nor replayed messages renew the worker. A stalled worker reports `text_idle_timeout` with `timeout_seconds`.
+
+If the last streaming client disconnects, a productive run has 300 seconds to finish or regain a listener. An authorized identical replay can reconnect to the same output. Deduplicate replayed content. Polling the dashboard does not attach a listener. After the grace period a detached worker is interrupted with `client_detached`. Earlier inactivity, explicit cancellation or shutdown can end work sooner. Completed results remain available.
 
 ## Supported HTTP surface
 
@@ -347,6 +404,16 @@ The Responses built-in `{"type":"web_search"}` and optional boolean `external_we
 
 ### Chatbot compatibility
 
+#### Stateless Chat
+
+Clients that own their conversation history can send `X-Harness-Interaction-Mode: stateless` on ordinary Codex `POST /v1/chat/completions` requests, including streaming requests. Start each user turn with its relevant history. Omit conversation bindings and the visual session header. Send the same interaction mode on every tool-result continuation and idempotent retry. Use a fresh idempotency key for each distinct POST. Responses, images, planning and goals do not accept the header.
+
+Codex receives instructions to ask for missing information in the final reply. Harness omits both managed question tools. A clarification with `finish_reason: "stop"` finishes the run. The next user reply starts a new run. Permissions still require an explicit decision. This mode leaves authorization, execution isolation, worker capacity, stored conversations and retention unchanged.
+
+For `finish_reason: "tool_calls"`, return the original assistant declaration and matching tool result before the deadline. Each new call gets `session_idle_timeout_seconds` from the time Harness creates the interaction (default 1,800 seconds). This deadline is independent of the streaming inactivity timer and the worker lifetime. Stopping, restarting or inspecting the worker leaves the deadline unchanged. A missing result cancels the pending interaction and run at expiry, including during startup recovery. A late result receives HTTP 409 with `tool_result_expired`. Unmarked requests keep their interactive behavior, including existing pending interactions.
+
+#### Research tools
+
 Chat Completions accepts the existing chatbot format with either the private application key or an enrolled `chatbot: true` key. Each key retains its own permissions and history access. Set these registry values after [operator authorization](operations.md#qualify-native-web-search). If the client specifies a reasoning effort, use one that passed search qualification for that mode. For example, select `xhigh` if discovery lists only `xhigh` under live variants.
 
 ```dotenv
@@ -360,11 +427,17 @@ TEXT_MODEL_LOCAL_HARNESS_CODEX_TOOL_ALLOWLIST=server:websearch
 | `features.web_search=false` | Disable search, including during image-prompt preparation |
 | Native function calling with the three document and analysis tools alone | Disable search unless explicitly enabled |
 | Native function calling with the five research tools | Request server-side research |
+| Stateless native calling with only `python_analysis` | Disable search unless explicitly enabled |
+| Stateless native calling with `python_analysis`, `web_search` and `read_url` | Request server-side research |
 | Plain request with no chatbot fields or search extension | Application key inherits the authorized automatic default. Dedicated chatbot key defaults to disabled |
 
 The gateway recognizes `params`, `features` and `tool_ids` on these Chat requests. Matching declarations may be combined. Contradictions fail before dispatch. The chatbot can omit all three fields when its ordinary search setting is off. **Omission cannot communicate an opt-out with the application key.** Use `harness.web_search.mode=disabled`, explicit false, a restricted server policy or the dedicated chatbot key when search must stay off. Ordinary application requests keep their general client functions.
 
 Research mode may send `params.function_calling=native` plus the established five function schemas. The gateway consumes the exact web_search and read_url pair as an advertisement of optional provider research capabilities. No separate grant is needed for document-derived queries. This does not implement arbitrary page reads, offset extraction or find operations. The three remaining document and analysis functions use their existing client bridge. Finishing with an empty tool list and explicit false narrows the worker at the tool-result boundary. The legacy nested search callback protocol remains unsupported. The adjacent research UI may still warn about missing callback evidence. Ordinary chat can render the inline answer directly.
+
+In stateless mode, omit both document tools when no searchable upload exists. Keep each turn's list stable across tool results, except for the existing empty-list finalization. The same schema validation, search qualification and authorization apply to every combination.
+
+Upgrade Harness first, then restart the chatbot backend. To roll back, finish in-flight requests, set `HARNESS_STATELESS_CHAT=false` in the chatbot startup environment and restart that backend before reverting Harness. This restores the previous declarations and omits the header. Cancel any abandoned earlier waits from the [dashboard](dashboard.md).
 
 ### Evidence and reconnect
 
@@ -432,7 +505,7 @@ For a native `web_search.completed` with `action:search`, inspect the individual
 | Explicit empty array on a qualified action | `results_available:true`, `result_count:0`, `retrieval:empty` |
 | Recognized results on a qualified action | `results_available:true`. Only `retrieval:verified` confirms that the provider returned search results |
 | `partial:true` or `truncated:true` | Some entries or fields were unavailable, withheld or limited. `result_count` counts reported entries and `returned_count` counts recorded discoveries |
-| `action:openPage` or `findInPage` | Codex 0.179.0 reports the action. `page_access:unknown` leaves successful access unconfirmed |
+| `action:openPage` or `findInPage` | Codex reports the action. `page_access:unknown` leaves successful access unconfirmed |
 
 The summary includes separate counts of verified searches, empty searches, unknown actions, failures, unconfirmed actions, verified pages and verified extractions. A mixed outcome requires inspecting each completion. Even a verified search cannot establish a complete result set, successful page access, factual correctness or precise citation spans. A preceding steering sequence records chronology only. Search turn references cannot be used as steering authorization tokens.
 

@@ -451,6 +451,14 @@ def test_worker_and_controller_require_a_user_namespace(tmp_path, monkeypatch):
     )
     assert len(commands) == 2
     config = mounted["/private/codex/config.toml"]
+    # Codex 0.180 writes TUI diagnostics under CODEX_HOME/log/tui.
+    # Keep this in the private session, outside the project and its file API.
+    args = commands[1]
+    home = args.index("CODEX_HOME")
+    assert args[home + 1] == "/private/codex" and "log_dir" not in config
+    mount = args.index(policy["session_home"])
+    assert args[mount - 1 : mount + 2] == ["--bind", policy["session_home"], "/private/codex"]
+    assert str(workspace) not in args
     assert config["features"]["shell_tool"] is False
     assert config["web_search"] == "disabled"
     assert mounted["/etc/codex/requirements.toml"]["allowed_web_search_modes"] == []

@@ -2,12 +2,30 @@
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 from ..common import digest, require
 from ..config import CODEX
 from .models import SearchCapabilities, SearchEvidence
+
+
+def stable_version(version):
+    if isinstance(version, str) and re.fullmatch(
+        r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}", version
+    ):
+        return tuple(map(int, version.split(".")))
+    return ()
+
+
+def supports_search(report):
+    """A stable App Server may attempt qualification. A version alone proves no capabilities."""
+    return report.get("transport") == "codex-app-server" and stable_version(report.get("version")) >= (
+        0,
+        179,
+        0,
+    )
 
 
 def report_path(cfg):
@@ -19,20 +37,24 @@ def search_host(cfg):
     return binary.with_name("codex-code-mode-host")
 
 
-def verified_host_hash(cfg):
+def host_hash(cfg):
     from ..adapters import hash_file
 
     path = search_host(cfg)
     if not (
-        cfg.web_search.code_mode_host_sha256
-        and path.is_absolute()
+        path.is_absolute()
         and path.is_file()
         and not path.is_symlink()
         and os.access(path, os.X_OK)
         and path.stat().st_uid in (0, os.getuid())
         and not path.stat().st_mode & 0o022
-        and hash_file(path) == cfg.web_search.code_mode_host_sha256
     ):
+        raise ValueError("Missing or unsafe Codex code-mode host.")
+    return hash_file(path)
+
+
+def verified_host_hash(cfg):
+    if not cfg.web_search.code_mode_host_sha256 or host_hash(cfg) != cfg.web_search.code_mode_host_sha256:
         raise ValueError("Missing or changed Codex code-mode host.")
     return cfg.web_search.code_mode_host_sha256
 
@@ -101,7 +123,8 @@ class NativeSearch:
             return None
         key = qualification_key(self.pin, model, effort, run_mode, mode)
         item = self.records.get(key)
-        transport = self.registry.reports[route]["transport"]
+        report = self.registry.reports[route]
+        transport = report["transport"]
         if (
             not isinstance(item, dict)
             or item.get("schema_version") != 1
@@ -115,8 +138,8 @@ class NativeSearch:
             or item.get("action_observed") is not True
             or item.get("control_passed") is not True
             or item.get("source_verified") is not True
-            or transport != "codex-app-server"
-            or self.registry.reports[route]["version"] != "0.179.0"
+            or not supports_search(report)
+            or item.get("version", report["version"]) != report["version"]
         ):
             return None
         if run_mode == "goal" and (
