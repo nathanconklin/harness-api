@@ -616,6 +616,13 @@ class CodexCLI:
                     "Codex did not inspect every supplied image.",
                 )
                 text = visible(ev.get("message"))
+                if (
+                    not text.strip()
+                    and r["mode"] == "plan"
+                    and r.get("plan_validation", {}).get("status") in {"draft", "correcting"}
+                ):
+                    # Keep only previously validated details from this proposal. This is never approvable.
+                    text = "Planning ended without a final summary. Review the available draft and request changes."
                 require(text.strip(), 502, "empty_output", "No confirmed final CLI message.")
                 yield {"type": "text", "text": text}
             return

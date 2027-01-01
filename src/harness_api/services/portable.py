@@ -21,7 +21,7 @@ RUN = {
     "attempt",
     "image_metadata",
 }
-PLAN = {"revision", "text", "checks", "tasks", "criteria"}
+PLAN = {"revision", "text", "checks", "check_descriptions", "tasks", "criteria", "draft"}
 QUESTION = {"kind", "questions", "run_id", "justification", "operation", "name"}
 EVENT = {"seq", "ts", "rid", "kind"}
 RESEARCH = {"rid", "turn_id", "search_id", "source_id", "seq", "observed", "relation", "url", "rank"}
@@ -207,9 +207,9 @@ def validate(manifest, content, limits):
 def restore_progress(svc, who, c, manifest, written):
     for plan in manifest.get("plans", []):
         require(isinstance(plan, dict) and isinstance(plan.get("text"), str))
-        details = select(plan, {"criteria", "tasks", "checks"})
+        details = select(plan, {"criteria", "tasks", "checks", "check_descriptions"})
         if details:
-            proposal(details)
+            details = proposal(details)
         item = dict(
             id=uid("plan"),
             revision=len(c["plans"]) + 1,
@@ -218,6 +218,9 @@ def restore_progress(svc, who, c, manifest, written):
             workspace_version=c["workspace_version"],
             **details,
         )
+        if plan.get("draft"):
+            item.update(draft=True, checks=[])
+            item.pop("check_descriptions", None)
         item["digest"] = plan_digest(item)
         c["plans"].append(item)
     if manifest["format"] == 1:

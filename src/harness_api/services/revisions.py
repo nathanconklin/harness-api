@@ -195,6 +195,9 @@ class Revisions:
                     criteria=plan["criteria"],
                     tasks=[dict(text=t, status="pending") for t in plan["tasks"]],
                 )
+                r.pop("check_descriptions", None)
+                if plan.get("check_descriptions"):
+                    r["check_descriptions"] = plan["check_descriptions"]
             r["granted_operations"] = []
             r.pop("interaction_id")
             r["revision_result"] = dict(

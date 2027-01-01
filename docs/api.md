@@ -520,3 +520,15 @@ GET /v1/harness/conversations/{cid}/snapshot returns an authorized run, answer, 
 PUT /v1/harness/conversations/{cid}/context takes user and assistant items, a replace boolean, If-Match and Idempotency-Key. An idle sync invalidates native context, plans and grants while retaining execution records and files.
 
 POST /v1/harness/conversations/{cid}/goal-preview accepts an objective and If-Match. Show effective checks and workspace to the user. For a confirmed direct goal send the returned confirmation as goal_confirmation with the same input and revision. A change requires another review. When direct is false request a read-only plan.
+
+### Managed command previews and plan correction
+
+Authorized command events may also include `description`, `preview`, `readonly` and `redacted`. The description identifies the observed invocation. A preview displays recognized Python or shell syntax for the final inline argument. Treat all fields as plain text. Never execute a displayed preview. The gateway withholds other inline code, sensitive paths and unrecognized arguments. Output filtering, execution isolation and the `commands:read` requirement still apply.
+
+During planning, a recoverable proposal validation error returns field guidance to Codex in the current turn. The gateway allows one correction. A `plan.validation` event and the snapshot's `run.plan_validation` expose `status` (correcting, corrected or draft) with optional `field` and `reason`. These diagnostics omit rejected inputs. Security, authorization and budget errors retain their normal handling.
+
+An unresolved proposal completes as a read-only plan with `draft: true` and an empty checks list, even if operator defaults are configured. Approval and goal submission return `plan_revision_required`. Request a revised plan with /plan and review the new checks. Existing plans without the draft flag retain their original semantics.
+
+### Readable verification checks
+
+Planning and scope revision tools may include `check_descriptions`, one plain-language sentence of up to 240 characters per command in order. When present, the plan snapshot, approved goal and portable plan retain these descriptions. Missing or mismatched descriptions are omitted. Operator substitutions discard descriptions unless the effective commands match exactly. Clients should keep each original argument array available for inspection before approval. A description explains intent and provides no evidence of success.

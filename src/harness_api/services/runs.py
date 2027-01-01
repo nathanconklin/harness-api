@@ -410,6 +410,9 @@ class Runs:
                 )
             if mode == "goal" and c and c["plans"]:
                 p = c["plans"][-1]
+                require(
+                    not p.get("draft"), 409, "plan_revision_required", "Request a corrected plan first."
+                )
                 expected = p["id"] + "@" + str(p["revision"])
                 explicit = (prompt.strip().split() or [""])[0] == expected or (
                     body.get("plan_id") == p["id"] and body.get("plan_revision") == p["revision"]
@@ -520,6 +523,8 @@ class Runs:
                     r["prompt"] = r["objective"]
                 r["tasks"] = [dict(text=t, status="pending") for t in plan.get("tasks", [prompt])]
                 r["checks"] = plan.get("checks", self.cfg.goal_checks)
+                if plan.get("check_descriptions"):
+                    r["check_descriptions"] = plan["check_descriptions"]
                 r["plan_digest"] = plan.get("digest")
                 r["approved_by"] = plan.get("approved_by")
                 r["step_budget"] = self.cfg.limits.max_steps
@@ -813,8 +818,11 @@ class Runs:
                 check_content(event)
                 pending = event
                 break
-            elif kind == "proposal" and r["mode"] == "plan":
+            elif kind in ("proposal", "proposal_error") and r["mode"] == "plan":
                 r["proposal"] = event["value"]
+                if kind == "proposal_error" or "plan_validation" in r:
+                    r["plan_validation"] = event.get("validation", {"status": "corrected"})
+                    self.db.event(cid, rid, "plan.validation", r["plan_validation"])
                 self.db.put_run(r)
             elif kind in ("progress", "task", "tool"):
                 if kind == "progress" and "index" in event:
@@ -954,14 +962,21 @@ class Runs:
                     text += "\n\nProposed tasks and acceptance criteria\n" + encode(
                         {"tasks": plan["tasks"], "criteria": plan["criteria"]}
                     )
-                if plan["checks"]:
+                if plan.get("draft"):
+                    r["plan_validation"]["status"] = "draft"
+                    text += (
+                        "\n\nRead-only draft. Request changes before approval. "
+                        + r["plan_validation"]["reason"]
+                    )
+                elif plan["checks"]:
                     text += "\n\nVerification commands included in this approval (argv)\n" + encode(
                         plan["checks"]
                     )
                 elif not self.router.registry.simulation:
                     text += "\n\nNo independent checks are available. A goal will pause until the plan includes checks."
                 c["plans"].append(plan)
-                text += f"\n\nTo authorize implementation, submit /goal {plan['id']}@{plan['revision']}"
+                if not plan.get("draft"):
+                    text += f"\n\nTo authorize implementation, submit /goal {plan['id']}@{plan['revision']}"
             if not pending and r["mode"] == "goal" and not verified:
                 r["blocker"] = (
                     "Verification did not pass. Review the recorded attempts."

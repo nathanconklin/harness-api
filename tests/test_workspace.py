@@ -85,3 +85,29 @@ def test_sanitized_observation(env):
     assert response.json()["data"][-1]["data"]["excerpt"] == "3 passed in 0.5s"
     policy.scopes.discard("commands:read")
     assert client.get(path).json()["data"][-1]["data"] == {}
+
+
+def test_bounded_command_previews():
+    from harness_api.services.command_display import evidence
+
+    assert evidence(["python3", "-c", "import docx"])["preview"] == "import docx"
+    assert evidence(
+        ["python3", "-B", "-c", "import importlib.util\nprint(importlib.util.find_spec('docx'))"]
+    )["preview"].endswith("('docx'))")
+    assert evidence(["bash", "-lc", "which libreoffice && ls -la /workspace"])["preview"].startswith(
+        "which"
+    )
+    partial = evidence(["python3", "-c", "from docx import Document; Document('private input')"])
+    assert "from docx import Document" in partial["description"] and "private input" not in str(partial)
+    for argv in (
+        ["python3", "-c", "import docx; print('private input')"],
+        ["sh", "-c", "ls -la; cat .env"],
+        ["bash", "-c", "ls $(pwd)"],
+        ["cat", "../secrets.py"],
+        ["python3", "-c", "import docx\n" * 1000],
+        ["ls", "sk-" + "x" * 18 + ".md"],
+        ["which", "unlisted"],
+    ):
+        data = evidence(argv)
+        assert data["redacted"] and not data.get("preview") and argv[-1] not in str(data)
+    assert display(["file", "/workspace/docs/report.docx"]) == ["file", "/workspace/docs/report.docx"]

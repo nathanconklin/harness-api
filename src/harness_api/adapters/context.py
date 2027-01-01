@@ -73,11 +73,11 @@ def text_input(c, r, fresh):
         parts.append("Client instructions:\n" + r["instructions"])
     if r["mode"] == "plan":
         parts.append(
-            "Plan only. Ask for clarification when necessary. Leave the project unchanged. If available, call harness_propose_checks before the final answer. Propose concrete independent checks using argv arrays, not shell strings."
+            "Plan only. Ask for clarification when necessary. Leave the project unchanged. If available, call harness_propose_checks before the final answer. Include nonempty tasks and criteria. Use independent read-only argv arrays with single-line arguments (no newlines, tabs or control characters). Include check_descriptions in the same call, one concise plain-language explanation of what each check will verify, in order. Keep the proposal within 32768 encoded bytes. Use [] for checks if none apply. Finish with a readable plan summary. Do not repeat structured fields, JSON, commands or authorization instructions in the summary."
         )
     if r["mode"] == "goal":
         parts.append(
-            "Implement the approved objective and report verification evidence and remaining work. Use harness_task when available. Approved tasks and criteria: "
+            "Implement the approved objective and report verification evidence and remaining work. Use harness_task when available. When proposing a revision, include check_descriptions in the same call, one explanation per check in order. Approved tasks and criteria: "
             + encode([r.get("tasks"), r.get("criteria")])
         )
     if r.get("answer"):

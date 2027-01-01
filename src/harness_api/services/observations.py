@@ -7,44 +7,13 @@ from contextvars import ContextVar
 from functools import wraps
 
 from ..common import Fault, uid
+from .command_display import display as display
+from .command_display import evidence
 
 _observer = ContextVar("command_observer", default=None)
-SAFE = frozenset(
-    "ls pwd cat head tail wc find rg grep git python python3 pytest ruff npm node npx cargo go make tsc".split()
-)
-WORDS = frozenset(
-    "test tests run build lint check status diff log -q -l -a -la -n -m --short --stat --version pytest ruff vitest tsc . src docs".split()
-)
-PATH = re.compile(r"(?:[\w.-]{1,50}/){0,6}[\w.-]{1,64}\.(?:py|ts|tsx|js|jsx|md|css|html|rs|go)")
 SUMMARY = re.compile(
     r"(?:[= ]*\d+ (?:passed|failed|skipped)(?:, \d+ (?:passed|failed|skipped))*(?: in [\d.]+s)?[= ]*|All checks passed!|nothing to commit, working tree clean)"
 )
-
-
-def display(argv):
-    if (
-        not isinstance(argv, list)
-        or not argv
-        or not all(isinstance(x, str) for x in argv)
-        or argv[0] not in SAFE
-    ):
-        return None
-    result = [argv[0]]
-    for arg in argv[1:16]:
-        if arg in WORDS:
-            result.append(arg)
-        elif (
-            argv[0] in {"cat", "ls", "head", "tail", "wc", "pytest", "ruff"}
-            and PATH.fullmatch(arg)
-            and not re.search(r"(?i)secret|token|passw|credential|key|private|\.\.|[a-z0-9]{24}", arg)
-        ):
-            result.append(arg)
-        else:
-            result.append("[withheld]")
-            break
-    if len(argv) > 16:
-        result.append("…")
-    return result
 
 
 def observe_commands(fn):
@@ -82,7 +51,8 @@ def observation(argv, readonly):
     data = dict(
         command_id=uid("cmd"),
         kind="verification" if readonly and mode == "goal" else "command",
-        argv=display(argv),
+        readonly=readonly,
+        **evidence(argv),
         cwd=".",
     )
     start = clock.mono()

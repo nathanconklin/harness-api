@@ -8,7 +8,7 @@ from ..common import require
 from ..security import check_content
 from ..services.broker import fetch
 from ..services.files import local
-from ..services.planning import proposal, questions
+from ..services.planning import CHECK_DESCRIPTIONS, CHECKS, ITEMS, proposal, questions, review_proposal
 from ..services.references import describe, read_approved
 from ..services.vision import image_content
 from ..storage import atomic
@@ -83,21 +83,19 @@ async def view_image(cfg, workspace, run, args):
 
 
 async def propose(cfg, workspace, run, args):
-    return Outcome(
-        "Recorded for review. No commands executed.", dict(type="proposal", value=proposal(args))
-    )
+    return Outcome(*review_proposal(run, args))
 
 
 async def goal_scope(cfg, workspace, run, args):
     if args == {"assessment": "within_scope"}:
         return Outcome("Continue only the approved objective.")
     require(
-        set(args) == {"assessment", "objective", "tasks", "criteria", "checks"}
+        set(args) - {"check_descriptions"} == {"assessment", "objective", "tasks", "criteria", "checks"}
         and args["assessment"] == "revision"
         and isinstance(args["objective"], str)
         and 0 < len(args["objective"].strip()) <= 8192
     )
-    details = proposal({k: args[k] for k in ("tasks", "criteria", "checks")})
+    details = proposal({k: v for k, v in args.items() if k not in {"assessment", "objective"}})
     return Outcome(event=dict(type="plan_revision", objective=args["objective"], proposal=details))
 
 
@@ -181,8 +179,9 @@ MANAGED_TOOLS = {
     ),
     "harness_propose_checks": ManagedTool(
         "Record success criteria, ordered tasks and read-only verification argv arrays for human approval. Use an empty checks list if no checks apply.",
-        {"tasks": strings, "criteria": strings, "checks": {"type": "array", "items": strings}},
+        {"tasks": ITEMS, "criteria": ITEMS, "checks": CHECKS, "check_descriptions": CHECK_DESCRIPTIONS},
         propose,
+        required=("tasks", "criteria", "checks"),
         modes=("plan",),
         features=("isolated_commands",),
     ),
@@ -193,7 +192,8 @@ MANAGED_TOOLS = {
             "objective": {"type": "string"},
             "tasks": strings,
             "criteria": strings,
-            "checks": {"type": "array", "items": strings},
+            "checks": CHECKS,
+            "check_descriptions": CHECK_DESCRIPTIONS,
         },
         goal_scope,
         required=("assessment",),

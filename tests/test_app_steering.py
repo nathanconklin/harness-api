@@ -222,7 +222,8 @@ def test_revise_same_live_goal(env, controller, monkeypatch, decision):
         objective="revised objective",
         tasks=["file"],
         criteria=["file present"],
-        checks=[["other"]],
+        checks=cfg.goal_checks if decision == "approve" else [["other"]],
+        check_descriptions=["Check the revised result."],
     )
     spin(api)
     assert not calls
@@ -232,6 +233,9 @@ def test_revise_same_live_goal(env, controller, monkeypatch, decision):
     assert intervention["review_started_at"] < intervention["review_expires_at"] <= clock.now() + 1800
     plan = intervention["plan"]
     assert not plan["approved"] and plan["checks"] == cfg.goal_checks
+    assert plan.get("check_descriptions") == (
+        ["Check the revised result."] if decision == "approve" else None
+    )
     body = dict(
         conversation_id=cid,
         revision=plan["revision"],
@@ -264,6 +268,7 @@ def test_revise_same_live_goal(env, controller, monkeypatch, decision):
     run = svc.db.run(rid)
     assert run["status"] == "completed" and run["steps"][0]["status"] == "verified"
     assert calls == cfg.goal_checks and run["attempt"] == 1
+    assert run.get("check_descriptions") == plan.get("check_descriptions")
     assert [p["method"] for p in controller.requests].count("turn/start") == 1
 
 
@@ -518,3 +523,64 @@ def test_account_check_sanitizes_login_failures(message, code):
             await rpc.close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("outcome", ["corrected", "draft", "no retry", "no summary"])
+def test_document_plan_recovery(env, controller, outcome):
+    api, svc, _, _ = env
+    if outcome != "corrected":
+        svc.cfg.goal_checks = [["operator-check"]]
+    cid, rid, _ = start(env, "plan", "Create a Word report")
+    original = set(svc.db.workspace(cid).rglob("*"))
+    controller.tool("harness_question", question="Which title?")
+    spin(api)
+    iid = svc.db.run(rid)["interaction_id"]
+    assert api.post(
+        "/v1/harness/interactions/" + iid + "/answer", json={"answers": {"reply": "Summary"}}
+    ).is_success
+    spin(api)
+    details = dict(
+        tasks=["Write report"], criteria=["Report opens"], check_descriptions=["Check the Word module."]
+    )
+    bad = [["python3", "-c", "import docx\nprint('withheld input')"]]
+    good = [["python3", "-c", "import docx"]]
+    controller.tool("harness_propose_checks", **details, checks=bad)
+    spin(api)
+    assert (
+        "Correct the proposal once" in controller.tools[-1] and "withheld input" not in controller.tools[-1]
+    )
+    assert svc.db.run(rid)["plan_validation"]["field"] == "checks"
+    assert "Check 1, argument 3 contains a line break" in controller.tools[-1]
+    if outcome != "no retry":
+        controller.tool("harness_propose_checks", **details, checks=good if outcome == "corrected" else bad)
+        spin(api)
+    if outcome == "draft":
+        assert "Do not retry" in controller.tools[-1]
+        controller.tool("harness_propose_checks", **details, checks=good)
+        spin(api)
+        assert "No more proposals" in controller.tools[-1]
+    controller.stop("" if outcome == "no summary" else "Create the document, then validate it.")
+    spin(api)
+    snap = api.get(CONV + cid + "/snapshot", params={"run_id": rid}).json()
+    assert "withheld input" not in str(snap)
+    assert snap["run"]["status"] == "completed"
+    assert snap["run"]["plan_validation"]["status"] == ("corrected" if outcome == "corrected" else "draft")
+    assert [r["method"] for r in controller.requests].count("turn/start") == 1
+    plan = snap["plan"]
+    assert plan["tasks"] == details["tasks"] and not plan["approved"]
+    assert set(svc.db.workspace(cid).rglob("*")) == original
+    approve = api.post(
+        "/v1/harness/plans/" + plan["id"] + "/approve",
+        json=dict(conversation_id=cid, revision=plan["revision"]),
+    )
+    if outcome == "corrected":
+        assert plan["checks"] == good and approve.is_success
+        assert plan["check_descriptions"] == details["check_descriptions"]
+        assert svc.db.conv(cid)["plans"][-1]["digest"] == plan["digest"]
+    else:
+        assert "check_descriptions" not in plan
+        assert plan["draft"] and not plan["checks"]
+        assert approve.status_code == 409 and approve.json()["error"]["code"] == "plan_revision_required"
+        for goal in ("/goal", "/goal " + plan["id"] + "@1"):
+            denied = api.post(CONV + cid + "/runs", json={"mode": "goal", "input": goal})
+            assert denied.status_code == 409 and denied.json()["error"]["code"] == "plan_revision_required"

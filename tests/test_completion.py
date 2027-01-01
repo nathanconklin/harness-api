@@ -215,7 +215,12 @@ def test_grouped_questions_and_approval(env, monkeypatch):
         else:
             yield {
                 "type": "proposal",
-                "value": {"criteria": ["success"], "tasks": ["implement"], "checks": [["check", "result"]]},
+                "value": {
+                    "criteria": ["success"],
+                    "tasks": ["implement"],
+                    "checks": [["check", "result"]],
+                    "check_descriptions": ["Check the result."],
+                },
             }
             yield {"type": "text", "text": "My plan"}
 
@@ -243,6 +248,7 @@ def test_grouped_questions_and_approval(env, monkeypatch):
     data = c.post(f"/v1/harness/conversations/{cid}/export").content
     cid2 = c.post("/v1/harness/conversations/import", content=data).json()["id"]
     assert not svc.db.conv(cid2)["plans"][0]["approved"]
+    assert svc.db.conv(cid2)["plans"][0]["check_descriptions"] == ["Check the result."]
 
 
 async def wait(task):

@@ -257,3 +257,53 @@ def test_discovery_matches_eligible_tools(policy, env, monkeypatch):
         assert set(names) == set(
             managed_tools(policy, dict(mode=mode, tasks=["task"], input_images=["image"]), FEATURES)
         )
+
+
+def test_proposal_schema_and_sanitized_feedback():
+    import jsonschema
+
+    from harness_api.services.planning import review_proposal
+
+    schema = MANAGED_TOOLS["harness_propose_checks"].schema("harness_propose_checks", None, {})[
+        "inputSchema"
+    ]
+    base = dict(tasks=["Write"], criteria=["Opens"], checks=[])
+    jsonschema.validate(base, schema)
+    for invalid in (
+        dict(tasks=[" "]),
+        dict(criteria=[]),
+        dict(checks=[[]]),
+        dict(checks=[["python3", "-c", "first\nsecond"]]),
+        dict(checks=[["x" * 2049]]),
+    ):
+        args = base | invalid
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(args, schema)
+        result, event = review_proposal({}, args)
+        assert event["validation"]["field"] == next(iter(invalid))
+        assert "Correct the proposal once" in result
+    assert review_proposal({}, base | {"extra_private_value": 1})[1]["validation"]["field"] == "fields"
+    assert review_proposal({}, base | {"tasks": ["x" * 1024] * 40})[1]["validation"]["field"] == "size"
+    for command, hint in (([" "], "nonblank executable"), (["x", 2], "argument 2 must be a string")):
+        feedback, _ = review_proposal({}, base | {"checks": [command]})
+        assert hint in feedback
+    with pytest.raises(Fault) as exc:
+        review_proposal({}, base | {"checks": [["sk-" + "x" * 20]]})
+    assert exc.value.code == "secret_detected"
+
+
+def test_optional_check_descriptions_are_bound_to_the_effective_commands():
+    from harness_api.services.planning import make_plan, proposal
+
+    base = dict(tasks=["Write"], criteria=["Opens"], checks=[["python3", "-c", "import docx"]])
+    for invalid in (None, [], ["one", "two"], [" "], [None], ["a\nb"], ["x" * 241], "a"):
+        assert proposal(dict(base, check_descriptions=invalid)) == base
+    with pytest.raises(Fault) as exc:
+        proposal(dict(base, check_descriptions=["sk-" + "x" * 20]))
+    assert exc.value.code == "secret_detected"
+    run = dict(id="r", proposal=proposal(dict(base, check_descriptions=[" Check the Word module. "])))
+    conversation = dict(plans=[], workspace_version=1)
+    plan = make_plan(conversation, run, "Write a report.", [])
+    assert plan["checks"] == base["checks"] and plan["check_descriptions"] == ["Check the Word module."]
+    replaced = make_plan(conversation, run, "Write a report.", [["operator"]])
+    assert "check_descriptions" not in replaced

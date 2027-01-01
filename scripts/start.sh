@@ -99,6 +99,7 @@ for name in (
     "adapters/__init__.py", "adapters/codex_app_server.py", "adapters/steering.py", "adapters/rpc.py",
     "adapters/public_reasoning.py", "services/activity.py", "services/text_stream.py",
     "services/revisions.py", "services/steering.py", "services/goals.py", "services/planning.py", "services/sessions.py",
+    "services/observations.py", "services/command_display.py",
     "search/__init__.py", "search/models.py", "search/normalize.py", "search/policy.py",
     "search/registry.py", "search/evidence.py", "search/native.py", "search/qualification.py",
     "platforms/process.py", "platforms/linux.py", "services/files.py", "services/monitor.py",
